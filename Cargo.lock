@@ -2471,6 +2471,7 @@ name = "interpolini-core"
 version = "0.1.36"
 dependencies = [
  "ffmpeg-next",
+ "libc",
  "libloading 0.9.0",
  "rayon",
  "serde",

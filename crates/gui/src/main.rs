@@ -54,6 +54,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if interpolini_core::probe_child() {
         return Ok(());
     }
+    interpolini_core::crash::guard();
     let arguments: Vec<String> = std::env::args().collect();
     if arguments
         .get(1)
@@ -65,12 +66,6 @@ fn main() -> Result<(), slint::PlatformError> {
     config::mark();
     interpolini_core::budget::enter(interpolini_core::budget::Class::Interactive);
     config::create();
-    let report = config::app_dir().join("panic.txt");
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = std::fs::write(&report, format!("{} {info}", env!("CARGO_PKG_VERSION")));
-        previous(info);
-    }));
     let _ = slint::set_xdg_app_id("interpolini");
     let ui = App::new()?;
     let weak = ui.as_weak();

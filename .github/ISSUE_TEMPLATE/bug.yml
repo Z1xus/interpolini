@@ -13,7 +13,7 @@ body:
     id: debug
     attributes:
       label: Debug info
-      description: Click the version at the bottom right of the app (it says "Copied"), then paste here.
+      description: Click the version at the bottom right of the app (it says "Copied"), then paste here. If the app crashes before that, run `.\interpolini-cli --debug-info` in the app folder and paste its output.
       render: text
     validations:
       required: true

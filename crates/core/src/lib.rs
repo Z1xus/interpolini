@@ -25,6 +25,7 @@ mod color;
 mod compose;
 pub mod config;
 mod copy;
+pub mod crash;
 mod decode;
 mod dedup;
 mod encode;

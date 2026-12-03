@@ -1,5 +1,5 @@
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -16,6 +16,7 @@ const USAGE: &str = "usage: interpolini-cli [options] <clip>...
   -1, --join                put all clips into one file, in their order
   -g, --global              ignore the configs in the folder of the clip
   -j, --json                print events as json lines
+      --debug-info          print debug info
 
 settings are the same as in interpolini.ini, written as section.key=value:
   interpolini-cli -s interpolation.fps=480 -s output.codec=hevc clip.mp4";
@@ -212,6 +213,7 @@ fn main() -> ExitCode {
     if interpolini_core::probe_child() {
         return ExitCode::SUCCESS;
     }
+    interpolini_core::crash::guard();
     let code = render();
     interpolini_core::shutdown();
     code
@@ -272,6 +274,13 @@ fn render() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--debug-info" => {
+                let config = config::load(Path::new(""), true, "default").config;
+                let about = interpolini_core::about();
+                let version = env!("CARGO_PKG_VERSION");
+                println!("interpolini {version}\n{about}\n{}", config.to_ini());
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {
