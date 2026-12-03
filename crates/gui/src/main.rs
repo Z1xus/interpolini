@@ -51,6 +51,9 @@ fn details(ui: &App, state: &Shared) -> impl FnOnce() -> String + Send + use<> {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    if interpolini_core::probe_child() {
+        return Ok(());
+    }
     let arguments: Vec<String> = std::env::args().collect();
     if arguments
         .get(1)

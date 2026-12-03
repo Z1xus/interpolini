@@ -1,6 +1,10 @@
 use std::ffi::c_void;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use ffmpeg_next::format::{self, Pixel};
 use ffmpeg_next::log::Level;
@@ -77,39 +81,153 @@ fn presets(name: &str) -> Option<(&'static str, [&'static str; 4])> {
     }
 }
 
-// the hardware encoders that open on this system, found once
-pub(crate) static OPENS: OnceLock<Vec<&'static str>> = OnceLock::new();
+// the hardware encoders that open on this system, found once, none when the probe could not run
+static OPENS: OnceLock<Option<Vec<&'static str>>> = OnceLock::new();
+pub(crate) static CRASHED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static PROBING: AtomicBool = AtomicBool::new(false);
 
-pub fn find_encoders() {
-    OPENS.get_or_init(|| {
-        let meta = Meta {
-            width: 1280,
-            height: 720,
-            ..Meta::standard()
-        };
-        let codecs = [Codec::H264, Codec::Hevc, Codec::Av1];
-        let names = codecs.into_iter().flat_map(|codec| {
+// the child gets the names to skip in this variable, so no argument can look like it
+const PROBE: &str = "INTERPOLINI_FIND_ENCODERS";
+// a child that takes longer has a driver that hangs
+const DEADLINE: Duration = Duration::from_secs(20);
+
+pub(crate) fn opens() -> Option<&'static [&'static str]> {
+    OPENS.get().and_then(Option::as_deref)
+}
+
+fn hardware() -> impl Iterator<Item = &'static str> {
+    [Codec::H264, Codec::Hevc, Codec::Av1]
+        .into_iter()
+        .flat_map(|codec| {
             let output = Output {
                 codec,
                 encoder: config::Encoder::Hardware,
                 ..Output::default()
             };
             candidates(&output).collect::<Vec<_>>()
-        });
-        ffmpeg_next::log::set_level(Level::Quiet);
-        let base = Rational(1, 60);
-        let found: Vec<&str> = names
-            .filter(|name| {
-                context(name, &meta, base, &Output::default(), None, false, false)
-                    .is_some_and(|c| c.is_ok())
-            })
-            .collect();
-        ffmpeg_next::log::set_level(Level::Error);
-        if found.iter().any(|name| name.ends_with("_nvenc")) {
-            engines();
-        }
-        found
+        })
+}
+
+// the output of a child and whether it ended well, it is stopped at the deadline
+fn child(exe: &Path, skip: &[&str]) -> Option<(String, bool)> {
+    let mut child = Command::new(exe)
+        .env(PROBE, skip.join(" "))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = out.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
     });
+    let start = Instant::now();
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if start.elapsed() < DEADLINE => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    Some((reader.join().unwrap_or_default(), ended))
+}
+
+// a broken driver can crash or hang when its encoder opens, so a child process tries them
+pub fn find_encoders() {
+    PROBING.store(true, Ordering::Relaxed);
+    OPENS.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let (mut tried, mut found, mut crashed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut engines = None;
+        loop {
+            let Some((text, ended)) = child(&exe, &tried) else {
+                // a later child that does not start keeps what the first ones found
+                if tried.is_empty() {
+                    return None;
+                }
+                break;
+            };
+            let before = tried.len();
+            // a name without a result is the step that crashed or hung
+            for line in text.lines() {
+                let mut words = line.split(' ');
+                let word = words.next().unwrap_or_default();
+                let Some(name) = hardware().chain(["engines"]).find(|name| *name == word) else {
+                    continue;
+                };
+                tried.push(name);
+                let result = words.next();
+                if name == "engines" {
+                    engines = result.and_then(|count| count.parse().ok());
+                    continue;
+                }
+                match result {
+                    Some("1") => found.push(name),
+                    Some(_) => {}
+                    None => crashed.push(name),
+                }
+            }
+            if ended || tried.len() == before {
+                break;
+            }
+        }
+        let _ = CRASHED.set(crashed);
+        let _ = ENGINES.set(engines.unwrap_or(1));
+        Some(found)
+    });
+}
+
+// true when this process is the child of find_encoders
+pub fn probe_child() -> bool {
+    let Ok(skip) = std::env::var(PROBE) else {
+        return false;
+    };
+    let skip: Vec<&str> = skip.split(' ').collect();
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        // no crash dialog, the parent sees the crash in the output
+        unsafe { SetErrorMode(0x0001 | 0x0002) };
+    }
+    ffmpeg_next::log::set_level(Level::Quiet);
+    let meta = Meta {
+        width: 1280,
+        height: 720,
+        ..Meta::standard()
+    };
+    let mut out = std::io::stdout();
+    for name in hardware().filter(|name| !skip.contains(name)) {
+        let _ = write!(out, "{name}");
+        let _ = out.flush();
+        let opens = context(
+            name,
+            &meta,
+            Rational(1, 60),
+            &Output::default(),
+            None,
+            false,
+            false,
+        )
+        .is_some_and(|c| c.is_ok());
+        let _ = writeln!(out, " {}", u8::from(opens));
+        let _ = out.flush();
+    }
+    // the nvenc chips are asked here too, that opens a session in the driver
+    if !skip.contains(&"engines") {
+        let _ = write!(out, "engines");
+        let _ = out.flush();
+        let _ = writeln!(out, " {}", engines());
+        let _ = out.flush();
+    }
+    true
 }
 
 // what the effort sets on the encoder that a render picks, or what the options set in its place
@@ -118,7 +236,7 @@ pub fn effort(output: &Output, effort: Effort) -> String {
     if let Some((key, value)) = pairs(&output.options).find(|pair| keys.contains(&pair.0)) {
         return format!("Options set {key} {value}");
     }
-    let Some(opens) = OPENS.get() else {
+    let Some(opens) = opens() else {
         return String::new();
     };
     let chosen = pairs(&output.options)
@@ -749,9 +867,14 @@ impl Encoder {
         let base = Rational(fps.1 as i32, fps.0 as i32);
         let mut failure = String::from("no encoder for this codec");
         let chosen = pairs(&config.options).find(|pair| pair.0 == "c:v");
+        // a render waits for a running probe, so it opens no encoder that crashed there
+        let hardware = chosen.is_none() && config.encoder != config::Encoder::Software;
+        if hardware && PROBING.load(Ordering::Relaxed) {
+            find_encoders();
+        }
         let names: Vec<&str> = match chosen {
             Some(pair) => vec![pair.1],
-            None => match OPENS.get() {
+            None => match opens() {
                 Some(opens) => candidates(config)
                     .filter(|name| name.starts_with("lib") || opens.contains(name))
                     .collect(),

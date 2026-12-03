@@ -209,6 +209,9 @@ fn terminal() -> bool {
 }
 
 fn main() -> ExitCode {
+    if interpolini_core::probe_child() {
+        return ExitCode::SUCCESS;
+    }
     let code = render();
     interpolini_core::shutdown();
     code

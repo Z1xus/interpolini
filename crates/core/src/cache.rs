@@ -15,7 +15,7 @@ use crate::budget::{self, Class};
 use crate::compose::share;
 use crate::config::{Config, Effort, Masking, Output};
 use crate::decode::Meta;
-use crate::encode::{self, OPENS};
+use crate::encode;
 use crate::graph::{Graph, Info};
 use crate::work::{self, Cancel};
 
@@ -474,7 +474,7 @@ fn opened(
     hardware: bool,
 ) -> Option<encoder::video::Encoder> {
     encode::find_encoders();
-    let opens = OPENS.get()?;
+    let opens = encode::opens().unwrap_or_default();
     // the vulkan encoders crash when the gpu has no free memory, qsv and vaapi take no picture from memory
     let fits = |name: &&str| {
         hardware

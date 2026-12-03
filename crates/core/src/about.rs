@@ -4,6 +4,7 @@ use ffmpeg_next::encoder;
 
 use crate::budget::{self, Class};
 use crate::config;
+use crate::encode;
 use crate::work;
 
 const ENCODERS: [&str; 19] = [
@@ -145,6 +146,7 @@ fn system() -> Vec<(&'static str, String)> {
 
 // what a person needs to see to help with a problem: the build, the system and what is installed
 pub fn about() -> String {
+    encode::find_encoders();
     let directory = config::app_dir();
     let present = |name: &str| directory.join(libloading::library_filename(name)).exists();
     let installed = |present: bool| if present { "yes" } else { "no" };
@@ -191,6 +193,17 @@ pub fn about() -> String {
         (
             "encoders in ffmpeg",
             encoders.copied().collect::<Vec<_>>().join(" "),
+        ),
+        (
+            "hardware encoders",
+            encode::opens().map_or("not known".into(), |names| names.join(" ")),
+        ),
+        (
+            "encoders that crash",
+            encode::CRASHED
+                .get()
+                .map(|names| names.join(" "))
+                .unwrap_or_default(),
         ),
         (
             "open-svpflow library",
