@@ -63,6 +63,19 @@ fn target(job: &Job, extension: &str) -> PathBuf {
         .unwrap_or_default()
 }
 
+// a copy stays in the container of its source, which can hold its streams
+fn extension(job: &Job) -> String {
+    match job.copy {
+        true => job
+            .clip
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+        false => job.config.output.container.name().into(),
+    }
+}
+
 fn named(job: &Job) -> Result<Probe> {
     let name = job.clip.file_name().unwrap_or_default().to_string_lossy();
     probe(&job.clip).map_err(|error| format!("{name}: {error}").into())
@@ -589,7 +602,7 @@ fn render(
     let untouched = job.place == Place::default();
     let plain = untouched && job.speed == 1.0 && setup.munch.is_none();
     if job.copy || (plain && lossless(probe(&job.clip)?.fps, &job.config)) {
-        return copy(job, output, sink, cancel);
+        return copy(&[job], output, sink, cancel);
     }
     fit(
         &[(clip, job)],
@@ -633,9 +646,16 @@ fn joined(jobs: &[Job], sounds: &[Sound], setup: &Setup, sink: Sink, cancel: &Ca
     let started = Instant::now();
     let all: Vec<(usize, &Job)> = jobs.iter().enumerate().collect();
     let named = &jobs[base(&all).unwrap_or(0)];
-    let output = target(named, named.config.output.container.name());
+    let output = target(named, &extension(named));
     let _partial = work::partial(&output);
-    match fit(&all, Some(sounds), setup, &output, sink, cancel) {
+    // a copy puts the clips one after another, the gaps between them do not stay
+    let mut order: Vec<&Job> = jobs.iter().collect();
+    order.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.track.cmp(&b.track)));
+    let made = match named.copy {
+        true => copy(&order, &output, sink, cancel),
+        false => fit(&all, Some(sounds), setup, &output, sink, cancel),
+    };
+    match made {
         Ok(()) => {
             let seconds = started.elapsed().as_secs_f32();
             for clip in 0..jobs.len() {
@@ -667,12 +687,7 @@ fn separate(jobs: &[Job], setup: &Setup, sink: Sink, cancel: &Cancel) {
         }
         sink(Event::Start { clip });
         let started = Instant::now();
-        // a copy stays in the container of its source, which can hold its streams
-        let source = job.clip.extension().unwrap_or_default().to_string_lossy();
-        let output = match job.copy {
-            true => target(job, &source),
-            false => target(job, job.config.output.container.name()),
-        };
+        let output = target(job, &extension(job));
         let _partial = work::partial(&output);
         match render(job, clip, setup, &output, sink, cancel) {
             Ok(()) => {

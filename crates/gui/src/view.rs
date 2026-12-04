@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use interpolini_core::config::{self, Config, Ease};
-use interpolini_core::{Fade, Munch, Part, Place, Plan, Setup, lossless};
+use interpolini_core::{Fade, Munch, Part, Place, Plan, Setup, lossless, probe};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::settings::settings;
@@ -212,6 +212,18 @@ fn left(ui: &App, state: &State) {
         let start = f64::from(entry.cut.0) * entry.seconds;
         !entry.keys.is_empty() && entry.key(start, start - 0.005, start + 0.005).is_none()
     };
+    // clips join into one file only when their files have the same format
+    let joining = ui.get_mode() == Mode::Copy && !ui.get_separate();
+    let layout = |entry: &crate::state::Entry| probe(&entry.clip).ok().map(|probe| probe.layout);
+    let mut layouts = entries().filter(video).filter(|entry| !entry.missing);
+    let first = joining.then(|| layouts.next().and_then(layout)).flatten();
+    ui.set_joinable(!joining || layouts.all(|entry| first.is_some() && layout(entry) == first));
+    // one file has the clips one after another
+    let mut order: Vec<_> = entries().filter(video).collect();
+    order.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.track.cmp(&b.track)));
+    let gaps = order
+        .windows(2)
+        .any(|pair| (pair[1].at - pair[0].at - pair[0].kept()).abs() > 0.001);
     let lost = [
         ("images", entries().any(|entry| entry.still)),
         ("fades", entries().any(|entry| faded(&entry))),
@@ -230,6 +242,7 @@ fn left(ui: &App, state: &State) {
             "exact starts",
             entries().filter(video).any(|entry| early(&entry)),
         ),
+        ("gaps", !ui.get_apart() && gaps),
     ];
     let names: Vec<&str> = lost
         .iter()

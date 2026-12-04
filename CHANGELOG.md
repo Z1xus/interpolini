@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.37
+- New: Lossless cut joins clips into one file
+- Fixed: Lossless cut of some HEVC files
+- Fixed: Extra frames at the end of a lossless cut
+
 ## 0.1.36
 - Faster: MKV audio seeking
 - Fixed: Preview audio sync

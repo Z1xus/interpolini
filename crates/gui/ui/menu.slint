@@ -13,7 +13,7 @@ export component Menu inherits Rectangle {
     in property <int> missing;
     in property <bool> ripple;
     in-out property <bool> separate;
-    in property <bool> copying;
+    in property <bool> forced;
     in-out property <bool> preview-off;
     callback switched();
     callback add-clips();
@@ -309,8 +309,8 @@ export component Menu inherits Rectangle {
                 MenuItem {
                     text: "Export each clip separately";
                     toggle: true;
-                    checked: root.separate || root.copying;
-                    enabled: !root.copying;
+                    checked: root.separate || root.forced;
+                    enabled: !root.forced;
                     hovered(inside) => {
                         if inside {
                             root.sub = false;
@@ -318,7 +318,7 @@ export component Menu inherits Rectangle {
                     }
                     clicked => {
                         root.separate = !root.separate;
-                        root.save-preferences();
+                        root.switched();
                         file.close();
                     }
                 }

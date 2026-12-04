@@ -96,6 +96,8 @@ pub fn jobs(
     folder: Option<PathBuf>,
 ) -> (Vec<Job>, Vec<Sound>, Vec<usize>, f64) {
     let copy = mode == Mode::Copy;
+    // a copy keeps each clip whole, also in one file
+    let separate = separate || copy;
     let mut heard = sounds(state);
     // an image goes into the file of the timeline, and has no file of its own
     let mut rows = state.videos();
@@ -192,10 +194,8 @@ pub fn folder(ui: &App) -> Option<PathBuf> {
 }
 
 fn render(ui: &App, shared: &Shared) {
-    // a copy makes one file for each clip
     let mode = ui.get_mode();
-    let copy = mode == Mode::Copy;
-    let separate = ui.get_separate() || copy;
+    let separate = ui.get_apart();
     let setup = setup(ui, &lock(shared));
     let (jobs, sounds, rows, lead) = {
         let mut state = lock(shared);

@@ -278,6 +278,7 @@ pub struct Probe {
     // an image has no length and no frame rate
     pub still: bool,
     pub yuv444: bool,
+    pub layout: u64,
 }
 
 type ProbeKey = (PathBuf, Option<SystemTime>, u64);
@@ -310,6 +311,7 @@ fn stream_probe(path: &Path, input: &format::context::Input) -> Result<Option<Pr
             height: 0,
             still: false,
             yuv444: false,
+            layout: 0,
         }));
     };
     let params = unsafe { &*stream.parameters().as_ptr() };
@@ -372,6 +374,7 @@ fn stream_probe(path: &Path, input: &format::context::Input) -> Result<Option<Pr
         height,
         still,
         yuv444,
+        layout: 0,
     }))
 }
 
@@ -430,8 +433,13 @@ pub fn probe(path: &Path) -> Result<Probe> {
                 height: meta.map_or(0, |meta| meta.height),
                 still: meta.is_some_and(|meta| meta.still),
                 yuv444: meta.is_some_and(|meta| meta.yuv444),
+                layout: 0,
             }
         }
+    };
+    let probed = Probe {
+        layout: crate::copy::layout(&input),
+        ..probed
     };
     if let Some(key) = key {
         let mut cache = probe_cache()

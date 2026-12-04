@@ -987,7 +987,7 @@ pub fn wire(ui: &App, state: &Shared) {
                 if !group.contains(&link) {
                     group = vec![link];
                 }
-                // a copy has one file for each clip, so a clip does not cut into another one
+                // a copy cuts only on keyframes, so a clip does not cut into another one
                 if ui.get_copying() && group.iter().any(|link| clashes(&state, *link)) {
                     drop(state);
                     revert(&ui, &shared);

@@ -118,6 +118,10 @@ export component App inherits Window {
     in property <string> left;
     in property <string> estimate;
     in-out property <bool> separate;
+    in property <bool> joinable;
+    // clips of different formats can't join without a new encode
+    property <bool> forced: root.copying && !root.joinable;
+    out property <bool> apart: root.separate || root.forced;
     in-out property <bool> preview-off;
     in-out property <string> scope: "all clips";
     in property <[Piece]> art;
@@ -509,7 +513,7 @@ export component App inherits Window {
                 root.show-preferences();
             }
             separate <=> root.separate;
-            copying: root.copying;
+            forced: root.forced;
             preview-off <=> root.preview-off;
             switched => {
                 root.switched();
@@ -866,7 +870,8 @@ export component App inherits Window {
                 }
                 left: root.left;
                 estimate: root.estimate;
-                separate: root.separate;
+                separate: root.apart;
+                forced: root.forced && !root.separate;
                 rendering: root.rendering;
                 progress: root.progress;
                 status: root.status;

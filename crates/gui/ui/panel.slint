@@ -272,6 +272,7 @@ export component Panel inherits Rectangle {
     in property <string> left;
     in property <string> estimate;
     in property <bool> separate;
+    in property <bool> forced;
     in property <bool> rendering;
     in property <float> progress;
     in property <string> status;
@@ -777,6 +778,9 @@ export component Panel inherits Rectangle {
             }
             if root.copying && root.left != "": Note {
                 text: "Not kept: " + root.left;
+            }
+            if root.forced: Note {
+                text: "Formats differ, so each clip gets its own file";
             }
         }
 
@@ -1592,7 +1596,7 @@ export component Panel inherits Rectangle {
                     accessible-value-maximum: 100;
                 }
                 label := Text {
-                    text: root.rendering ? "Stop" : (root.copying || (root.configurable && root.lossless && (root.separate || root.videos < 2)) ? "Export" : "Render") + (root.videos > 1 && (root.separate || root.copying) ? " \{root.videos} clips" : "");
+                    text: root.rendering ? "Stop" : (root.copying || (root.configurable && root.lossless && (root.separate || root.videos < 2)) ? "Export" : "Render") + (root.videos > 1 && root.separate ? " \{root.videos} clips" : "");
                     color: ready ? Theme.ink : Theme.faint;
                     font-size: 13px;
                     accessible-role: none;
