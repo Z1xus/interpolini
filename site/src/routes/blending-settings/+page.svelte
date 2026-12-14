@@ -20,12 +20,11 @@
 	const intensity = range("Intensity", "intensity", 0, 4, 0.1);
 	const gamma = range("Gamma", "gamma", 1, 10, 0.1);
 	const weighting: Control = {
-		kind: "choose",
+		kind: "curve",
 		label: "Weighting",
-		options: weightings.map((name) => ({
-			label: name,
-			show: blended({ weighting: name })
-		}))
+		options: weightings,
+		initial: "equal",
+		custom: "[1, 2, 5]"
 	};
 </script>
 
@@ -84,6 +83,11 @@
 		> shows the weights from the first frame to the last. No weighting is correct, so pick the blur you
 		like.
 	</p>
+	<p>
+		Pick custom to use your own weights. The first number is the weight of the earliest 
+		frame, and the last number is the weight of the latest frame. The list is
+		stretched to the number of blended frames, so the middle numbers repeat.
+	</p>
 	<table>
 		<tbody>
 			<tr><th>equal</th><td>every frame counts the same</td></tr>
@@ -96,7 +100,7 @@
 				<th>vegas</th>
 				<td>equal, but the two end frames count half when the count is even</td>
 			</tr>
-			<tr><th>custom</th><td>a list of weights, such as [1, 2, 5]</td></tr>
+			<tr><th>custom</th><td>a custom list of weights</td></tr>
 		</tbody>
 	</table>
 </Section>

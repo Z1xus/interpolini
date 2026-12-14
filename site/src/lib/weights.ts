@@ -13,6 +13,15 @@ export type Weighting = (typeof weightings)[number];
 
 const customCurve = [1, 2, 5];
 
+export function curveOf(text: string) {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
+	const values = trimmed.slice(1, -1).split(",").map((value) => Number(value.trim()));
+	if (values.length === 0) return undefined;
+	if (!values.every((value) => Number.isFinite(value) && value > 0)) return undefined;
+	return values;
+}
+
 const spread = (count: number, start: number, end: number) =>
 	Array.from({ length: count }, (_, x) => (x * (end - start)) / Math.max(count - 1, 1) + start);
 
@@ -20,12 +29,12 @@ const gaussian = (count: number, mean: number, start: number, end: number) =>
 	spread(count, start, end).map((x) => Math.exp(-((x - mean) ** 2) / 2));
 
 const vegas = (ratio: number) => {
-	const factor = Math.trunc(ratio);
+	const factor = Math.round(ratio);
 	if (factor % 2 === 1) return Array<number>(factor).fill(1);
 	return Array.from({ length: factor + 1 }, (_, x) => (x === 0 || x === factor ? 1 : 2));
 };
 
-const raw = (ratio: number, weighting: Weighting) => {
+const raw = (ratio: number, weighting: Weighting, custom: number[]) => {
 	const count = Math.round(ratio) | 1;
 	const half = (count - 1) / 2;
 	switch (weighting) {
@@ -44,13 +53,13 @@ const raw = (ratio: number, weighting: Weighting) => {
 		case "vegas":
 			return vegas(ratio);
 		case "custom":
-			return spread(count, 0, customCurve.length - 0.1).map((x) => customCurve[Math.trunc(x)]);
+			return spread(count, 0, custom.length - 0.1).map((x) => custom[Math.trunc(x)]);
 	}
 };
 
-export function plan(ratio: number, weighting: Weighting) {
+export function plan(ratio: number, weighting: Weighting, custom: number[] = customCurve) {
 	if (Math.round(ratio) <= 1) return [1];
-	const weights = raw(ratio, weighting);
+	const weights = raw(ratio, weighting, custom);
 	const total = weights.reduce((sum, weight) => sum + weight, 0);
 	return weights.map((weight) => weight / total);
 }
@@ -77,10 +86,13 @@ export function planned(settings: readonly string[], source: number) {
 	if (read("blending.enabled", "yes") !== "yes" || fps >= rate)
 		return { source, output: rate, weights: [1] };
 	const intensity = Number(read("blending.intensity", "1"));
+	const value = read("blending.weighting", "equal");
+	const custom = curveOf(value);
+	const weighting = custom ? "custom" : (weightings as readonly string[]).includes(value) ? (value as Weighting) : "equal";
 	return {
 		source,
 		output: fps,
-		weights: plan((rate / fps) * intensity, read("blending.weighting", "equal") as Weighting)
+		weights: plan((rate / fps) * intensity, weighting, custom)
 	};
 }
 

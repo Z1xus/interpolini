@@ -12,7 +12,7 @@
 		control,
 		selected = $bindable(),
 		onchange
-	}: { control: Control; selected: number; onchange: () => void } = $props();
+	}: { control: Control; selected: number | string; onchange: () => void } = $props();
 	const pane = usePane();
 	const labels = $derived(control.kind === "choose" ? control.options.map((o) => o.label) : []);
 
@@ -80,6 +80,14 @@
 		pane.playback.stop();
 		pane.playback.frame = frame;
 	};
+
+	let curve = $state("");
+
+	$effect(() => {
+		if (control.kind === "curve" && !control.options.includes(selected as string)) {
+			curve = selected as string;
+		}
+	});
 </script>
 
 {#snippet tile(frame: number)}
@@ -93,15 +101,44 @@
 		max={control.max}
 		step={control.step}
 		{onchange}
-		bind:value={selected}
+		bind:value={() => selected as number, (value) => (selected = value)}
 	/>
 {:else if control.kind === "choose"}
 	<Segment
 		label={control.label}
 		options={labels}
 		{onchange}
-		bind:value={() => labels[selected], (label) => (selected = labels.indexOf(label))}
+		bind:value={() => labels[selected as number], (label) => (selected = labels.indexOf(label))}
 	/>
+{:else if control.kind === "curve"}
+	{@const picked = control.options.includes(selected as string) ? (selected as string) : "custom"}
+	<div class="grid gap-3">
+		<Segment
+			label={control.label}
+			options={[...control.options]}
+			{onchange}
+			bind:value={
+				() => picked, (label) => (selected = label === "custom" ? curve || control.custom : label)
+			}
+		/>
+		{#if picked === "custom"}
+			<label class="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-3 text-sm text-muted">
+				Custom weights
+				<input
+					type="text"
+					value={selected as string}
+					spellcheck="false"
+					autocomplete="off"
+					oninput={(event) => {
+						curve = event.currentTarget.value;
+						selected = curve;
+						onchange();
+					}}
+					class="rounded-sm border border-seam bg-transparent px-2 py-1 font-mono text-ink focus:border-accent focus:outline-2 focus:outline-accent"
+				/>
+			</label>
+		{/if}
+	</div>
 {:else}
 	<FrameStrip
 		label={control.label}

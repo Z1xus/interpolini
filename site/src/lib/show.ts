@@ -10,7 +10,7 @@ import {
 	type AssetName,
 	type GridName
 } from "#lib/assets.ts";
-import { planned, type Weighting } from "#lib/weights.ts";
+import { curveOf, planned, type Weighting } from "#lib/weights.ts";
 import type { Scene, Spot } from "#lib/window.ts";
 
 export type View = "normal" | "difference";
@@ -20,6 +20,7 @@ export type Blend = {
 	intensity: number;
 	gamma: number;
 	weighting: Weighting;
+	custom: string;
 	stride: number;
 };
 
@@ -37,6 +38,13 @@ export type Control =
 			max: number;
 			step: number;
 	  }
+	| {
+			kind: "curve";
+			label: string;
+			options: readonly string[];
+			initial: string;
+			custom: string;
+	  }
 	| { kind: "frames"; label: string; from: number; to: number };
 
 const defaults: Blend = {
@@ -44,6 +52,7 @@ const defaults: Blend = {
 	intensity: 1,
 	gamma: 1,
 	weighting: "equal",
+	custom: "[1, 2, 5]",
 	stride: 1
 };
 
@@ -69,6 +78,8 @@ export const differences = (grid: GridName, label: string, variant: string): Con
 		{ label: "difference", show: tile(grid, variant), view: "difference" }
 	]
 });
+
+export const curveBlend = (control: Extract<Control, { kind: "curve" }>,value: string): Partial<Blend> => control.options.includes(value) ? { weighting: value as Weighting, custom: control.custom } : { weighting: "custom", custom: value };
 
 export const assetOf = (show: Show): AssetName => ("blend" in show ? "moment" : show.grid);
 
@@ -99,12 +110,12 @@ export const settingsOf = (show: Show) => {
 			];
 		return settings ? renderOf(show.grid, settings) : [];
 	}
-	const { fps, intensity, gamma, weighting, stride } = show.blend;
+	const { fps, intensity, gamma, weighting, custom, stride } = show.blend;
 	return [
 		`blending.fps=${fps}`,
 		`blending.intensity=${intensity}`,
 		`blending.gamma=${gamma}`,
-		`blending.weighting=${weighting}`,
+		`blending.weighting=${weighting === "custom" ? custom.trim() || defaults.custom : weighting}`,
 		`interpolation.fps=${moment.rate / stride}`
 	];
 };
@@ -118,26 +129,31 @@ export const planOf = (settings: readonly string[], show?: Show) => {
 	return planned(settings, sourceRate);
 };
 
-export function initialOf(control: Control | undefined, show: Show | undefined, frame: number) {
+export function initialOf(control: Control | undefined, show: Show | undefined, frame: number): number | string {
 	if (control?.kind === "choose") {
 		return Math.max(
 			control.options.findIndex(({ label }) => label === control.initial),
 			0
 		);
 	}
+	if (control?.kind === "curve") return control.initial;
 	if (control?.kind === "frames") return frame;
 	if (control?.kind !== "range" || !show || !("blend" in show)) return 0;
 	return show.blend[control.field];
 }
 
-export function labelOf(control: Control, selected: number) {
-	if (control.kind === "choose") return control.options[selected].label;
+export function labelOf(control: Control, selected: number | string) {
+	if (control.kind === "choose") return control.options[selected as number].label;
 	return `${selected}`;
 }
 
 const decimal = /^-?\d+(\.\d+)?$/;
 
 export function selectedOf(control: Control, text: string) {
+	if (control.kind === "curve") {
+		if (control.options.includes(text)) return text;
+		return curveOf(text) ? text : undefined;
+	}
 	if (control.kind === "choose") {
 		const index = control.options.findIndex(({ label }) => label === text);
 		return index < 0 ? undefined : index;
