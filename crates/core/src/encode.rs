@@ -16,7 +16,7 @@ use crate::audio::{Lane, Mixer, RATE, Source, name, seek};
 use crate::budget;
 use crate::compose::Scaler;
 use crate::config::{self, Codec, Effort, Output};
-use crate::decode::{Meta, absolute, title};
+use crate::decode::{Device, Gpu, Meta, absolute, title};
 use crate::munch::{Munch, crush};
 
 // the frames from one key frame to the next, each encoder has another default
@@ -318,23 +318,30 @@ fn options(name: &str, output: &Output, sized: bool, packed: bool) -> Dictionary
 }
 
 // vaapi and vulkan encode from surfaces on the gpu, not from memory
-fn surfaces(video: &mut encoder::video::Video, meta: &Meta, format: Pixel) -> Result<()> {
+fn surfaces(
+    video: &mut encoder::video::Video,
+    meta: &Meta,
+    format: Pixel,
+    shared: Option<&Device>,
+) -> Result<()> {
     let kind = if format == Pixel::VAAPI {
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
     } else {
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN
     };
     unsafe {
-        let mut device = std::ptr::null_mut();
-        let code = ffi::av_hwdevice_ctx_create(
-            &mut device,
-            kind,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            0,
-        );
-        if code < 0 {
-            return Err(ffmpeg_next::Error::from(code).into());
+        let mut device = shared.map_or(std::ptr::null_mut(), Device::reference);
+        if device.is_null() {
+            let code = ffi::av_hwdevice_ctx_create(
+                &mut device,
+                kind,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            );
+            if code < 0 {
+                return Err(ffmpeg_next::Error::from(code).into());
+            }
         }
         let mut frames = ffi::av_hwframe_ctx_alloc(device);
         ffi::av_buffer_unref(&mut device);
@@ -588,52 +595,69 @@ pub(crate) fn context(
     packed: bool,
 ) -> Option<std::result::Result<encoder::video::Encoder, String>> {
     let codec = encoder::find_by_name(name)?;
-    let mut video = codec::Context::new_with_codec(codec)
-        .encoder()
-        .video()
-        .ok()?;
-    video.set_width(meta.width);
-    video.set_height(meta.height);
-    let yuv444 = codec
-        .video()
-        .ok()
-        .and_then(|video| video.formats())
-        .is_some_and(|mut formats| formats.any(|format| format == Pixel::YUV444P));
-    let format = match name.rsplit('_').next() {
-        Some("qsv") => Pixel::NV12,
-        Some("vaapi") => Pixel::VAAPI,
-        Some("vulkan") => Pixel::VULKAN,
-        _ if meta.yuv444 && yuv444 => Pixel::YUV444P,
-        _ => Pixel::YUV420P,
+    let shared = match name.rsplit('_').next() {
+        Some("nvenc") if !pairs(&config.options).any(|(key, _)| key == "gpu") => {
+            Device::active(Gpu::AV_HWDEVICE_TYPE_CUDA)
+        }
+        Some("vaapi") => Device::active(Gpu::AV_HWDEVICE_TYPE_VAAPI),
+        _ => None,
     };
-    video.set_format(format);
-    if matches!(format, Pixel::VAAPI | Pixel::VULKAN)
-        && let Err(error) = surfaces(&mut video, meta, format)
+    let open = |shared: Option<&Device>| {
+        let mut video = codec::Context::new_with_codec(codec)
+            .encoder()
+            .video()
+            .ok()?;
+        video.set_width(meta.width);
+        video.set_height(meta.height);
+        let yuv444 = codec
+            .video()
+            .ok()
+            .and_then(|video| video.formats())
+            .is_some_and(|mut formats| formats.any(|format| format == Pixel::YUV444P));
+        let format = match name.rsplit('_').next() {
+            Some("qsv") => Pixel::NV12,
+            Some("vaapi") => Pixel::VAAPI,
+            Some("vulkan") => Pixel::VULKAN,
+            _ if meta.yuv444 && yuv444 => Pixel::YUV444P,
+            _ => Pixel::YUV420P,
+        };
+        video.set_format(format);
+        if matches!(format, Pixel::VAAPI | Pixel::VULKAN) {
+            if let Err(error) = surfaces(&mut video, meta, format, shared) {
+                return Some(Err(format!("{name}: {error}")));
+            }
+        } else if let Some(device) = shared {
+            unsafe { (*video.as_mut_ptr()).hw_device_ctx = device.reference() };
+        }
+        video.set_time_base(base);
+        video.set_frame_rate(Some(base.invert()));
+        video.set_gop(GOP);
+        unsafe { (*video.as_mut_ptr()).thread_count = threads(name) as i32 };
+        video.set_colorspace(meta.space);
+        video.set_color_range(meta.range);
+        video.set_color_primaries(meta.primaries);
+        video.set_color_transfer_characteristic(meta.transfer);
+        if header {
+            video.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        if let Some(rate) = rate {
+            video.set_bit_rate(rate);
+        }
+        // svt-av1 takes a top rate only with a constant quality
+        if let Some(rate) = rate.filter(|_| name != "libsvtav1") {
+            video.set_max_bit_rate(rate);
+            // one second of the rate, with more the file can go over its size
+            unsafe { (*video.as_mut_ptr()).rc_buffer_size = rate.min(i32::MAX as usize) as i32 };
+        }
+        let opened = video.open_with(options(name, config, rate.is_some(), packed));
+        Some(opened.map_err(|error| format!("{name}: {error}")))
+    };
+    if let Some(device) = shared
+        && let Some(Ok(video)) = open(Some(&device))
     {
-        return Some(Err(format!("{name}: {error}")));
+        return Some(Ok(video));
     }
-    video.set_time_base(base);
-    video.set_frame_rate(Some(base.invert()));
-    video.set_gop(GOP);
-    unsafe { (*video.as_mut_ptr()).thread_count = threads(name) as i32 };
-    video.set_colorspace(meta.space);
-    video.set_color_range(meta.range);
-    video.set_color_primaries(meta.primaries);
-    video.set_color_transfer_characteristic(meta.transfer);
-    if header {
-        video.set_flags(codec::Flags::GLOBAL_HEADER);
-    }
-    if let Some(rate) = rate {
-        video.set_bit_rate(rate);
-    }
-    // svt-av1 takes a top rate only with a constant quality
-    if let Some(rate) = rate.filter(|_| name != "libsvtav1") {
-        video.set_max_bit_rate(rate);
-        // one second of the rate, with more the file can go over its size
-        unsafe { (*video.as_mut_ptr()).rc_buffer_size = rate.min(i32::MAX as usize) as i32 };
-    }
-    let opened = video.open_with(options(name, config, rate.is_some(), packed));
-    Some(opened.map_err(|error| format!("{name}: {error}")))
+    open(None)
 }
 
 pub enum Plan<'a> {

@@ -80,23 +80,28 @@ fn distance(first: &[u8], second: &[u8]) -> u64 {
 
 pub fn differences(clip: &Path, from: f64, to: f64, cancel: &Cancel) -> Result<Vec<Vec<f32>>> {
     const SAMPLE: i32 = 100;
-    let mut probe = Decoder::chosen(clip, |_, height| budget::own().min(budget::useful(height)))?
-        .following(&Follow::new(cancel));
-    let meta = probe.meta();
-    let Meta {
-        width,
-        height,
-        frames,
-        fps,
-        ..
-    } = meta;
+    let mut range = 0..0;
+    let mut split = None;
+    let mut probe = Decoder::chosen(clip, |fps, height, frames| {
+        range = (from * fps) as i32..((to * fps) as i32).min(frames);
+        let cores = budget::own().min(budget::useful(height));
+        let span = range.end.saturating_sub(range.start);
+        if span / SPOTS - SAMPLE >= crate::decode::NEAR && cores >= SPOTS as usize {
+            let share = cores / SPOTS as usize;
+            split = Some(share);
+            cores - share * (SPOTS as usize - 1)
+        } else {
+            cores
+        }
+    })?
+    .following(&Follow::new(cancel));
+    let Meta { width, height, .. } = probe.meta();
     let (width, height) = (width as usize, height as usize);
     let rows = height.div_ceil(STEP);
     let bytes = width * rows;
     let denom = bytes.max(1) as f32;
-    let rate = fps.0 as f64 / fps.1 as f64;
-    let (start, end) = ((from * rate) as i32, ((to * rate) as i32).min(frames));
-    let span = (end - start).max(0);
+    let (start, end) = (range.start, range.end);
+    let span = end.saturating_sub(start);
     if span <= 1 {
         return Ok(vec![Vec::new()]);
     }
@@ -122,11 +127,9 @@ pub fn differences(clip: &Path, from: f64, to: f64, cancel: &Cancel) -> Result<V
         let first = left + (right - left - SAMPLE) / 2;
         first..first + SAMPLE
     });
-    let cores = budget::own().min(budget::useful(meta.height));
-    if third - SAMPLE < crate::decode::NEAR || cores < SPOTS as usize {
+    let Some(threads) = split else {
         return ranges.map(|range| sample(&mut probe, range)).collect();
-    }
-    let threads = cores / SPOTS as usize;
+    };
     let mut probe = Some(probe);
     let tasks: Vec<_> = ranges.map(|range| (range, probe.take())).collect();
     budget::install(|| {

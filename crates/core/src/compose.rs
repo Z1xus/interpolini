@@ -143,19 +143,23 @@ impl Source {
         sink: Sink,
         cancel: &Cancel,
     ) -> Result<Self> {
-        let (kind, cache) = match still {
-            true => (Kind::Still(image_file(clip)?), None),
-            false => {
-                let graph = Graph::open(clip, config, sink, cancel)?;
-                let cache = Cache::new(clip, config, &graph);
-                (Kind::Clip(Box::new(graph)), cache)
-            }
-        };
+        if !still {
+            let graph = Graph::open(clip, config, sink, cancel)?;
+            return Ok(Self::from_graph(clip, config, graph));
+        }
         Ok(Self {
-            kind,
+            kind: Kind::Still(image_file(clip)?),
             held: None,
-            cache,
+            cache: None,
         })
+    }
+
+    pub(crate) fn from_graph(clip: &Path, config: &Config, graph: Graph) -> Self {
+        Self {
+            cache: Cache::new(clip, config, &graph),
+            kind: Kind::Clip(Box::new(graph)),
+            held: None,
+        }
     }
 
     pub fn graph(&self) -> Option<&Graph> {

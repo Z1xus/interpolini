@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
@@ -525,7 +525,7 @@ pub struct Decoder {
     full: (u32, u32),
     by: u32,
     stream: usize,
-    gpu: bool,
+    gpu: Option<Arc<Device>>,
     drained: bool,
     // the decoder was full, so the packet goes again
     pending: bool,
@@ -575,10 +575,46 @@ fn gpus() -> [Gpu; 2] {
     [Gpu::AV_HWDEVICE_TYPE_CUDA, own]
 }
 
-static FAILED_GPUS: [std::sync::atomic::AtomicBool; 2] = [
-    std::sync::atomic::AtomicBool::new(false),
-    std::sync::atomic::AtomicBool::new(false),
-];
+pub(crate) struct Device(*mut ffi::AVBufferRef);
+
+unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe { ffi::av_buffer_unref(&mut self.0) };
+    }
+}
+
+static DEVICES: [Mutex<Weak<Device>>; 2] = [const { Mutex::new(Weak::new()) }; 2];
+
+impl Device {
+    fn open(slot: usize, kind: Gpu) -> Option<Arc<Self>> {
+        let mut cached = DEVICES[slot].lock().ok()?;
+        if let Some(device) = cached.upgrade() {
+            return Some(device);
+        }
+        let mut ptr = std::ptr::null_mut();
+        let code = unsafe {
+            ffi::av_hwdevice_ctx_create(&mut ptr, kind, std::ptr::null(), std::ptr::null_mut(), 0)
+        };
+        if code < 0 {
+            return None;
+        }
+        let device = Arc::new(Self(ptr));
+        *cached = Arc::downgrade(&device);
+        Some(device)
+    }
+
+    pub(crate) fn active(kind: Gpu) -> Option<Arc<Self>> {
+        let slot = gpus().iter().position(|&gpu| gpu == kind)?;
+        DEVICES[slot].lock().ok()?.upgrade()
+    }
+
+    pub(crate) fn reference(&self) -> *mut ffi::AVBufferRef {
+        unsafe { ffi::av_buffer_ref(self.0) }
+    }
+}
 
 fn row(picture: &frame::Video, plane: usize, y: usize) -> &[u8] {
     &picture.data(plane)[y * picture.stride(plane)..]
@@ -926,14 +962,14 @@ fn rgb(format: Pixel) -> bool {
 
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::start(path, |_, _| 1, None)
+        Self::start(path, |_, _, _| 1, None)
     }
 
     pub fn threaded(path: &Path, threads: usize) -> Result<Self> {
-        Self::start(path, |_, _| threads, None)
+        Self::start(path, |_, _, _| threads, None)
     }
 
-    pub fn chosen(path: &Path, threads: impl FnOnce(f64, u32) -> usize) -> Result<Self> {
+    pub fn chosen(path: &Path, threads: impl FnOnce(f64, u32, i32) -> usize) -> Result<Self> {
         Self::start(path, threads, None)
     }
 
@@ -995,33 +1031,19 @@ impl Decoder {
         if !exact || cpu.meta.cropped || !(native(format, false) || yuv444(format)) {
             return None;
         }
-        if FAILED_GPUS
-            .iter()
-            .all(|failed| failed.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return None;
-        }
         let reference = cpu.picture(0).ok()?;
         let by = cpu.by;
         ffmpeg_next::log::set_level(Level::Quiet);
         let found = gpus().into_iter().enumerate().find_map(|(slot, kind)| {
-            if FAILED_GPUS[slot].load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            let mut opened = false;
-            let hit = [FLIGHT, 1].into_iter().find_map(|threads| {
-                let mut decoder = Self::start(path, |_, _| threads, Some(kind))
+            let device = Device::open(slot, kind)?;
+            [FLIGHT, 1].into_iter().find_map(|threads| {
+                let mut decoder = Self::start(path, |_, _, _| threads, Some(Arc::clone(&device)))
                     .ok()?
                     .shrink(by);
-                opened = true;
                 let picture = decoder.picture(0).ok()?;
                 decoder.meta = cpu.meta;
                 same(&picture, &reference).then_some(decoder)
-            });
-            if !opened {
-                FAILED_GPUS[slot].store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            hit
+            })
         });
         ffmpeg_next::log::set_level(Level::Error);
         found
@@ -1035,7 +1057,7 @@ impl Decoder {
     // a gpu that fails in the clip hands the rest of it to the cpu
     fn fetch(&mut self, n: i32) -> Result<frame::Video> {
         match self.decoded(n) {
-            Err(_) if self.gpu && self.cancel.check().is_ok() => {
+            Err(_) if self.gpu.is_some() && self.cancel.check().is_ok() => {
                 *self = self.cpu()?;
                 self.decoded(n)
             }
@@ -1073,8 +1095,8 @@ impl Decoder {
 
     fn start(
         path: &Path,
-        threads: impl FnOnce(f64, u32) -> usize,
-        gpu: Option<Gpu>,
+        threads: impl FnOnce(f64, u32, i32) -> usize,
+        gpu: Option<Arc<Device>>,
     ) -> Result<Self> {
         ffmpeg_next::init()?;
         if gpu.is_none() {
@@ -1118,19 +1140,22 @@ impl Decoder {
             _ => length(path, index, known, time_base * fps).ok_or("the clip has no length")?,
         };
 
+        let frames = i32::try_from(frames).unwrap_or(i32::MAX).max(1);
         let mut context = codec::Context::from_parameters(stream.parameters())?;
         context.set_threading(threading::Config {
             kind: threading::Type::Frame,
-            count: threads(fps, unsafe { (*stream.parameters().as_ptr()).height }
-                as u32),
+            count: threads(
+                fps,
+                unsafe { (*stream.parameters().as_ptr()).height } as u32,
+                frames,
+            ),
         });
-        if let Some(kind) = gpu {
-            let device = unsafe { &mut (*context.as_mut_ptr()).hw_device_ctx };
-            let (name, options) = (std::ptr::null(), std::ptr::null_mut());
-            let code = unsafe { ffi::av_hwdevice_ctx_create(device, kind, name, options, 0) };
-            if code < 0 {
-                return Err(ffmpeg_next::Error::from(code).into());
+        if let Some(device) = &gpu {
+            let reference = device.reference();
+            if reference.is_null() {
+                return Err("not enough memory".into());
             }
+            unsafe { (*context.as_mut_ptr()).hw_device_ctx = reference };
         }
         let decoder = match gpu.is_some() && context.id() == codec::Id::AV1 {
             // the default av1 decoder has no gpu path
@@ -1147,7 +1172,7 @@ impl Decoder {
             width: decoder.width() & !1,
             height: decoder.height() & !1,
             fps: (rate.numerator().into(), rate.denominator().into()),
-            frames: i32::try_from(frames).unwrap_or(i32::MAX).max(1),
+            frames,
             // the scaler turns rgb into bt709 yuv
             space: match rgb(format) {
                 true => color::Space::BT709,
@@ -1198,7 +1223,7 @@ impl Decoder {
             by: 1,
             meta,
             stream: index,
-            gpu: gpu.is_some(),
+            gpu,
             drained: false,
             pending: false,
             lost: false,
@@ -1235,14 +1260,14 @@ impl Decoder {
             match self.decoder.receive_frame(&mut self.ahead) {
                 Ok(()) => {
                     // a cpu picture means the gpu decode failed
-                    if self.gpu && !hardware(&self.ahead) {
+                    if self.gpu.is_some() && !hardware(&self.ahead) {
                         return Err("the gpu does not decode this clip".into());
                     }
                     let ticks = self.ahead.timestamp().map(|time| time - self.start);
                     let timed =
                         ticks.map(|ticks| (ticks as f64 * self.frames_per_tick).round() as i32);
                     let timed = timed.unwrap_or(self.at + 1);
-                    if self.gpu && timed.saturating_add(self.keep as i32) >= self.wanted {
+                    if self.gpu.is_some() && timed.saturating_add(self.keep as i32) >= self.wanted {
                         download(&mut self.ahead, &mut self.staging)?;
                     }
                     if unsafe { (*self.ahead.as_ptr()).decode_error_flags } != 0 {
@@ -1252,7 +1277,7 @@ impl Decoder {
                 }
                 Err(ffmpeg_next::Error::Eof) => return Ok(None),
                 Err(error)
-                    if self.gpu
+                    if self.gpu.is_some()
                         && !matches!(
                             error,
                             ffmpeg_next::Error::Other {
@@ -1281,7 +1306,7 @@ impl Decoder {
                     // a decoder that stays full after it gave no picture would spin, so the packet is lost
                     if !again && sent.is_err_and(|error| error == full) {
                         self.pending = true;
-                    } else if self.gpu {
+                    } else if self.gpu.is_some() {
                         sent?;
                     } else if sent.is_err() {
                         let time = self.packet.pts().or(self.packet.dts());
@@ -1328,7 +1353,7 @@ impl Decoder {
         self.at = -1;
         let limit = ahead(self.picture) + self.keep + 4;
         for (_, old) in self.past.drain(..) {
-            recycle(&mut self.staging, old, self.gpu, limit);
+            recycle(&mut self.staging, old, self.gpu.is_some(), limit);
         }
         self.after = None;
         Ok(())
@@ -1510,16 +1535,16 @@ impl Decoder {
                     match self.at >= 0 && !hardware(&last) {
                         true => self.past.push_back((self.at, last)),
                         false => {
-                            recycle(&mut self.staging, last, self.gpu, limit);
+                            recycle(&mut self.staging, last, self.gpu.is_some(), limit);
                             for (_, old) in self.past.drain(..) {
-                                recycle(&mut self.staging, old, self.gpu, limit);
+                                recycle(&mut self.staging, old, self.gpu.is_some(), limit);
                             }
                         }
                     }
                     if self.past.len() > self.keep
                         && let Some((_, old)) = self.past.pop_front()
                     {
-                        recycle(&mut self.staging, old, self.gpu, limit);
+                        recycle(&mut self.staging, old, self.gpu.is_some(), limit);
                     }
                     self.at = number;
                     self.after = None;

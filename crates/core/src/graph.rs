@@ -189,8 +189,18 @@ pub fn covering(frames: i32, from: (i64, i64), to: (i64, i64)) -> i32 {
 
 impl Graph {
     pub fn open(clip: &Path, config: &Config, sink: Sink, cancel: &Cancel) -> Result<Self> {
+        let input = Self::decode(clip, config, sink, cancel)?;
+        Self::build(clip, config, sink, cancel, input)
+    }
+
+    pub(crate) fn decode(
+        clip: &Path,
+        config: &Config,
+        sink: Sink,
+        cancel: &Cancel,
+    ) -> Result<(Decoder, Follow, Plan)> {
         // a blend reads the clip in its own decoders, this one only seeks
-        let threads = |fps, height| {
+        let threads = |fps, height, _| {
             let plan = Plan::new(fps, config);
             let dedup = config.dedup.enabled && config.dedup.threshold > 0.0;
             let plain = !dedup && plan.pre.is_none() && !plan.interpolate;
@@ -226,6 +236,32 @@ impl Graph {
 
         let plan = Plan::new(source_fps, config);
         let dedup = config.dedup.enabled && config.dedup.threshold > 0.0;
+        if (dedup || plan.pre.is_some() || plan.interpolate)
+            && !decoder.fast_cpu(source_fps, plan.interpolate)
+            && let Some(gpu) = Decoder::gpu_from(clip, &mut decoder)
+        {
+            sink(Event::Info("decoding on the gpu".into()));
+            decoder = gpu.following(&follow);
+        }
+        Ok((decoder, follow, plan))
+    }
+
+    pub(crate) fn build(
+        clip: &Path,
+        config: &Config,
+        sink: Sink,
+        cancel: &Cancel,
+        (decoder, follow, plan): (Decoder, Follow, Plan),
+    ) -> Result<Self> {
+        let meta = decoder.meta();
+        let Meta {
+            width,
+            height,
+            fps,
+            frames,
+            ..
+        } = meta;
+        let dedup = config.dedup.enabled && config.dedup.threshold > 0.0;
         let plain = !dedup && plan.pre.is_none() && !plan.interpolate;
         let Plan {
             blended, weights, ..
@@ -237,21 +273,15 @@ impl Graph {
                 (Feed::File(Box::new(Mutex::new(segments))), Fused::None)
             }
             (true, false) => (Feed::Plain(Box::new(Ahead::new(decoder))), Fused::None),
-            (false, _) => {
-                let decoder = match !decoder.fast_cpu(source_fps, plan.interpolate) {
-                    true => match Decoder::gpu_from(clip, &mut decoder) {
-                        Some(gpu) => {
-                            sink(Event::Info("decoding on the gpu".into()));
-                            gpu.following(&follow)
-                        }
-                        None => decoder,
-                    },
-                    false => decoder,
-                };
-                Self::host(decoder, config, &plan, sink, cancel)?
-            }
+            (false, _) => Self::host(decoder, config, &plan, sink, cancel)?,
         };
-        let blend = blend(&feed, &meta, weights, blending, *blended && fused == Fused::None);
+        let blend = blend(
+            &feed,
+            &meta,
+            weights,
+            blending,
+            *blended && fused == Fused::None,
+        );
         if *blended {
             let suffix = match fused {
                 Fused::Gpu => " in open-svpflow (auto)",

@@ -238,16 +238,41 @@ fn encode(
             sink(Event::Start { clip: index });
         }
         let mut config = job.config.retimed(job.speed);
-        if config.dedup.enabled
+        let probe = &probes[clip];
+        let detect = config.dedup.enabled
             && config.dedup.threshold == 0.0
             && config.dedup.repeats > 0.0
-            && !probes[clip].still
-        {
+            && !probe.still;
+        let scan = || {
             let (from, to) = job.cut.unwrap_or((0.0, f64::MAX));
-            let share = config.dedup.repeats / 100.0;
-            config.dedup.threshold = threshold(&differences(&job.clip, from, to, cancel)?, share);
-        }
-        let source = Source::open(&job.clip, &config, probes[clip].still, sink, cancel)?;
+            differences(&job.clip, from, to, cancel)
+        };
+        let concurrent = detect && resources::own() >= 4 && {
+            let plan = Shape::new(probe.fps, &config);
+            plan.interpolate || plan.pre.is_some()
+        };
+        let source = if concurrent {
+            let class = resources::current();
+            let input = std::thread::scope(|scope| -> Result<_> {
+                let analysis = scope.spawn(|| {
+                    resources::enter(class);
+                    scan()
+                });
+                let input = Graph::decode(&job.clip, &config, sink, cancel);
+                let samples = analysis
+                    .join()
+                    .map_err(|_| "duplicate detection stopped")??;
+                config.dedup.threshold = threshold(&samples, config.dedup.repeats / 100.0);
+                input
+            })?;
+            let graph = Graph::build(&job.clip, &config, sink, cancel, input)?;
+            Source::from_graph(&job.clip, &config, graph)
+        } else {
+            if detect {
+                config.dedup.threshold = threshold(&scan()?, config.dedup.repeats / 100.0);
+            }
+            Source::open(&job.clip, &config, probe.still, sink, cancel)?
+        };
         if let (Some((_, end)), Some(graph)) = (job.cut, source.graph()) {
             graph.stop(end);
         }
