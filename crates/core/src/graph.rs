@@ -588,7 +588,12 @@ impl Graph {
                         let next = blend.first(n.saturating_add(step));
                         source(first, next - first)?
                     }
-                    Some(blend) => blend.frame(|index| source(index, 1), n, width, height)?,
+                    Some(blend) => {
+                        if budget::current() == budget::Class::Interactive {
+                            clip.end(blend.first(n).saturating_add(blend.window() as i32));
+                        }
+                        blend.frame(|index| source(index, 1), n, width, height)?
+                    }
                     None => source(n, step)?,
                 }
             }

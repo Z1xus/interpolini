@@ -28,14 +28,10 @@ const AHEAD: usize = 8;
 const LEAD: Duration = Duration::from_millis(50);
 // playback starts with the frames that are ready after this time
 const START: Duration = Duration::from_millis(250);
-// the seconds that the picture may fall behind the sound before frames are left out
-const BEHIND: f64 = 0.5;
 // the seconds that the composer may fall behind before the size goes down
 const DEBT: f64 = 0.2;
 // the seconds of ready frames that let a slow composer go on at its size
 const RESERVE: f64 = 1.0;
-// about the time of the first picture of a new source
-const SEEK: f64 = 1.0;
 // the frames after a seek that a measure leaves out, the first one holds the seek
 const WARM: u32 = 1;
 // the seconds after the playhead that the cache fills even when older pieces must go
@@ -1304,8 +1300,11 @@ fn compose_all(
         loop {
             // the picture is behind the sound, so it leaves out frames to catch up
             let clock = reach.clock();
-            if stretch.time + f64::from(count) * step < clock - BEHIND {
-                count = (((clock + SEEK - stretch.time) / step).ceil() as u32).min(last);
+            let lag = clock - (stretch.time + f64::from(count) * step);
+            if lag > (step * f64::from(BURST)).max(LEAD.as_secs_f64()) {
+                let cost = spent / f64::from(done.max(1));
+                let next = clock + cost.min(START.as_secs_f64());
+                count = (((next - stretch.time) / step).ceil() as u32).min(last);
             }
             let moved = f64::from(count) * step;
             let begun = Instant::now();
@@ -1410,7 +1409,7 @@ fn compose_all(
                 smaller.push((base, layer.factor));
             }
             // the new sources seek, so the frames until they are ready are left out
-            let ready = ((reach.clock() + SEEK - stretch.time) / step).ceil() as u32;
+            let ready = ((reach.clock() + LEAD.as_secs_f64() - stretch.time) / step).ceil() as u32;
             count = count.max(ready).min(last);
             text = details(open, &layers, original, &setup).0;
             (warm, spent, done, debt) = (WARM, 0.0, 0, 0.0);
