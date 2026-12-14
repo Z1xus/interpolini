@@ -225,6 +225,22 @@ impl Frame {
         unsafe { (self.api.frame_stride)(self.raw, plane as i32) as usize }
     }
 
+    pub fn identical(&self, other: &Self, width: usize, height: usize, chroma: usize) -> bool {
+        (0..3).all(|plane| {
+            let shift = if plane == 0 { 0 } else { chroma };
+            let (width, height) = (width >> shift, height >> shift);
+            let (a, b) = (self.data(plane), other.data(plane));
+            let (sa, sb) = (self.stride(plane), other.stride(plane));
+            if a == b && sa == sb {
+                return true;
+            }
+            (0..height).all(|y| unsafe {
+                std::slice::from_raw_parts(a.add(y * sa), width)
+                    == std::slice::from_raw_parts(b.add(y * sb), width)
+            })
+        })
+    }
+
     pub fn copy(
         &self,
         planes: [*mut u8; 3],
@@ -234,13 +250,20 @@ impl Frame {
         chroma: usize,
     ) {
         for plane in 0..3 {
-            let shift = if plane > 0 { chroma } else { 0 };
-            for y in 0..height >> shift {
+            let shift = if plane == 0 { 0 } else { chroma };
+            let (width, height) = (width >> shift, height >> shift);
+            let (src, stride) = (self.data(plane), self.stride(plane));
+            let (dst, pitch) = (planes[plane], strides[plane]);
+            if stride == width && pitch == width as isize {
+                unsafe { std::ptr::copy_nonoverlapping(src, dst, width * height) };
+                continue;
+            }
+            for y in 0..height {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        self.data(plane).add(y * self.stride(plane)),
-                        planes[plane].offset(y as isize * strides[plane]),
-                        width >> shift,
+                        src.add(y * stride),
+                        dst.offset(y as isize * pitch),
+                        width,
                     );
                 }
             }

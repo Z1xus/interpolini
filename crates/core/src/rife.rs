@@ -325,9 +325,12 @@ impl Map for Rife {
         strides: [isize; 3],
     ) -> Result<()> {
         let (index, time) = self.place(n);
-        let [first, second] = inputs else {
-            let frame = inputs.first().ok_or("no source frame")?;
-            frame.copy(planes, strides, self.width, self.height, self.chroma);
+        let first = inputs.first().ok_or("no source frame")?;
+        let Some(second) = inputs
+            .get(1)
+            .filter(|second| !first.identical(second, self.width, self.height, self.chroma))
+        else {
+            first.copy(planes, strides, self.width, self.height, self.chroma);
             return Ok(());
         };
         let first = Picture::of(first, index);
