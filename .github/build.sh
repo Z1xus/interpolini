@@ -213,15 +213,19 @@ app() {
   {
     echo "Commit: $(git rev-parse HEAD)"
     echo "Target: $target"
-    echo "open-svpflow: $svpflow_release"
+    if [[ -n "${SVPFLOW_DIR:-}" ]]; then
+      echo "open-svpflow: local"
+    else
+      echo "open-svpflow: $svpflow_release"
+    fi
     echo "precotti: $precotti_release"
     rustc -Vv
   } > "$bin/BUILD.txt"
 }
 
 svpflow() {
-  local source="$work/open-svpflow-$svpflow_release-$target"
-  if [[ ! -d "$source" ]]; then
+  local source="${SVPFLOW_DIR:-$work/open-svpflow-$svpflow_release-$target}"
+  if [[ -z "${SVPFLOW_DIR:-}" && ! -d "$source" ]]; then
     curl -fsSL "https://github.com/Z1xus/open-svpflow/releases/download/$svpflow_release/$target.zip" -o "$work/download"
     check "$work/download" "$svpflow_package"
     unzip -q "$work/download" -d "$source"

@@ -197,7 +197,8 @@ impl Source {
         };
         let n = graph.info.number(seconds);
         if !matches!(&self.held, Some(held) if held.0 == n) {
-            self.held = Some((n, graph.frame(n, cancel)?));
+            let step = self.cache.as_ref().map_or(1, |cache| cache.form.every);
+            self.held = Some((n, graph.frame(n, step, cancel)?));
         }
         Ok(Picture(share(&self.held.as_ref().ok_or("no picture")?.1)))
     }
@@ -221,7 +222,7 @@ impl Source {
             if let Some(picture) = cache.read(index) {
                 return Ok(Picture(picture));
             }
-            self.held = Some((n, graph.frame(n, cancel)?));
+            self.held = Some((n, graph.frame(n, cache.form.every, cancel)?));
         }
         let picture = &self.held.as_ref().ok_or("no picture")?.1;
         match cache.write(index, picture, wait.then_some(cancel)) || !wait {

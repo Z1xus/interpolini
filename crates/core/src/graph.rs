@@ -555,15 +555,15 @@ impl Graph {
         }
     }
 
-    pub(crate) fn frame(&self, n: i32, cancel: &Cancel) -> Result<frame::Video> {
+    pub(crate) fn frame(&self, n: i32, step: i32, cancel: &Cancel) -> Result<frame::Video> {
         self.follow.set(cancel);
-        let picture = self.made_frame(n, cancel);
+        let picture = self.made_frame(n, step, cancel);
         // the host reads ahead after the call
         self.follow.set(&Cancel::default());
         picture
     }
 
-    fn made_frame(&self, n: i32, cancel: &Cancel) -> Result<frame::Video> {
+    fn made_frame(&self, n: i32, step: i32, cancel: &Cancel) -> Result<frame::Video> {
         let Info { width, height, .. } = self.info;
         let picture = match &self.feed {
             Feed::File(segments) => {
@@ -574,9 +574,10 @@ impl Graph {
             Feed::Host { derived, input, .. } => {
                 let clip = derived.as_ref().unwrap_or(input);
                 let last = clip.shape().frames - 1;
+                let step = if self.blend.is_some() { 1 } else { step };
                 let source = |n: i32| {
                     Ok(wrap(
-                        clip.frame(n.min(last))?,
+                        clip.frame(n.min(last), step)?,
                         width,
                         height,
                         self.meta.pixel(),
@@ -622,7 +623,7 @@ impl Graph {
 
     pub(crate) fn made(&self, n: i32, cancel: &Cancel) -> Result<Made> {
         let Feed::File(segments) = &self.feed else {
-            return self.frame(n, cancel).map(Made::Picture);
+            return self.frame(n, 1, cancel).map(Made::Picture);
         };
         let mut segments = segments.lock().unwrap_or_else(|poison| poison.into_inner());
         let mut made = segments.take(n, cancel)?;
@@ -647,7 +648,7 @@ impl Graph {
     }
 
     pub fn preview(&self, n: i32, width: u32, cancel: &Cancel) -> Result<Image> {
-        let picture = self.frame(n.clamp(0, self.info.frames - 1), cancel)?;
+        let picture = self.frame(n.clamp(0, self.info.frames - 1), 0, cancel)?;
         image(&self.scaler, &picture, width)
     }
 }

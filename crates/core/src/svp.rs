@@ -60,7 +60,10 @@ api! {
     set_threads: b"osvp_set_threads\0" fn(i32);
 }
 
+type GetFrameStep = unsafe extern "C" fn(Raw, i32, i32) -> Raw;
+
 pub struct Svp {
+    get_frame_step: Option<GetFrameStep>,
     api: &'static Api,
     context: Raw,
 }
@@ -302,7 +305,14 @@ impl Svp {
         if context.is_null() {
             return Err(unsafe { error(api, None) });
         }
-        let svp = Arc::new(Self { api, context });
+        let get_frame_step = unsafe { api._library.get::<GetFrameStep>(b"osvp_get_frame_step\0") }
+            .ok()
+            .map(|symbol| *symbol);
+        let svp = Arc::new(Self {
+            api,
+            context,
+            get_frame_step,
+        });
         *shared = Arc::downgrade(&svp);
         Ok(svp)
     }
@@ -546,8 +556,16 @@ impl Clip {
         unsafe { (self.svp.api.clip_set_end)(self.raw, last) };
     }
 
-    pub fn frame(&self, n: i32) -> Result<Frame> {
-        let raw = unsafe { (self.svp.api.get_frame)(self.raw, n) };
+    pub fn frame(&self, n: i32, step: i32) -> Result<Frame> {
+        let raw = match self.svp.get_frame_step {
+            Some(get) => unsafe { get(self.raw, n, step) },
+            None => {
+                if step > 1 {
+                    self.end(0);
+                }
+                unsafe { (self.svp.api.get_frame)(self.raw, n) }
+            }
+        };
         if raw.is_null() {
             return Err(unsafe { error(self.svp.api, Some(self)) });
         }
