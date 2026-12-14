@@ -626,15 +626,7 @@ impl Options {
         let animation = tuning == Tuning::Animation;
         let coarse = animation || speed == Speed::Fastest;
         let quick = coarse || speed == Speed::Faster;
-        let fast = if fast_mode {
-            match speed {
-                Speed::Medium | Speed::Fast => "fast:1,",
-                Speed::Faster => "fast:2,",
-                Speed::Fastest => "fast:3,",
-            }
-        } else {
-            ""
-        };
+        let fast = if fast_mode { "fast:1," } else { "" };
 
         let pel = if speed == Speed::Medium { "" } else { "pel:1," };
         let gpu_analyse = gpu
