@@ -1634,6 +1634,10 @@ impl Blend {
         (center - self.radius()).clamp(0, self.last) as i32
     }
 
+    pub fn single(&self) -> bool {
+        self.weights.len() == 1 && self.curve.is_none()
+    }
+
     pub fn window(&self) -> usize {
         self.weights.len()
     }

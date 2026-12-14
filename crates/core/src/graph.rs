@@ -574,8 +574,7 @@ impl Graph {
             Feed::Host { derived, input, .. } => {
                 let clip = derived.as_ref().unwrap_or(input);
                 let last = clip.shape().frames - 1;
-                let step = if self.blend.is_some() { 1 } else { step };
-                let source = |n: i32| {
+                let source = |n: i32, step| {
                     Ok(wrap(
                         clip.frame(n.min(last), step)?,
                         width,
@@ -584,8 +583,13 @@ impl Graph {
                     ))
                 };
                 match &self.blend {
-                    Some(blend) => blend.frame(source, n, width, height)?,
-                    None => source(n)?,
+                    Some(blend) if blend.single() => {
+                        let first = blend.first(n);
+                        let next = blend.first(n.saturating_add(step));
+                        source(first, next - first)?
+                    }
+                    Some(blend) => blend.frame(|index| source(index, 1), n, width, height)?,
+                    None => source(n, step)?,
                 }
             }
         };
@@ -614,11 +618,13 @@ impl Graph {
         true
     }
 
-    pub(crate) fn warm(&self, from: i32, end: i32, packed: bool) {
-        if let Feed::File(segments) = &self.feed {
-            let mut segments = segments.lock().unwrap_or_else(|poison| poison.into_inner());
-            segments.warm(from, end, packed);
-        }
+    pub(crate) fn warm(&self, from: i32, end: i32, packed: bool) -> bool {
+        let Feed::File(segments) = &self.feed else {
+            return false;
+        };
+        let mut segments = segments.lock().unwrap_or_else(|poison| poison.into_inner());
+        segments.warm(from, end, packed);
+        true
     }
 
     pub(crate) fn made(&self, n: i32, cancel: &Cancel) -> Result<Made> {

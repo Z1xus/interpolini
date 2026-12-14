@@ -254,7 +254,7 @@ fn encode(
         Ok(source)
     };
     let base = base(jobs)?;
-    let first = open(base)?;
+    let mut first = open(base)?;
     if let Some((track_count, handle)) = pending_keep
         && let Ok(heard) = handle.join()
     {
@@ -339,16 +339,31 @@ fn encode(
     let changed = upscaler.is_some() || muncher.is_some();
     let packed = packs(job, graph, timeline.is_some(), changed);
     let from = ((start - job.at) * rate).round().max(0.0) as i32;
-    graph.warm(from, from + frames, packed);
-    let mut encoder = Encoder::open(
-        format::output(&absolute(output))?,
-        &encoded,
-        fps,
-        config,
-        bits,
-        plan,
-        packed,
-    )?;
+    let warming = graph.warm(from, from + frames, packed);
+    let open_encoder = || {
+        Encoder::open(
+            format::output(&absolute(output))?,
+            &encoded,
+            fps,
+            config,
+            bits,
+            plan,
+            packed,
+        )
+    };
+    let mut encoder = if timeline.is_none() && !warming {
+        std::thread::scope(|scope| -> Result<_> {
+            let encoder = scope.spawn(open_encoder);
+            let inside = start - job.at * job.speed;
+            let picture = first.at_interval(inside, job.speed / rate, cancel);
+            let encoder = encoder.join().map_err(|_| "the encoder stopped")??;
+            picture?;
+            Ok(encoder)
+        })?
+    } else {
+        open_encoder()?
+    };
+    let graph = first.graph().ok_or("the timeline has no video")?;
     encoder.munch = setup.munch;
     let fallback = if meta.yuv444 && !encoder.yuv444 {
         " in 4:2:0, it has no 4:4:4"
@@ -468,7 +483,8 @@ fn encode(
                             let inside =
                                 job.cut.map_or(0.0, |cut| cut.0) + (time - job.at) * job.speed;
                             if let Some(source) = sources.get_mut(clip) {
-                                let picture = match source.at(inside, cancel) {
+                                let interval = job.speed / rate;
+                                let picture = match source.at_interval(inside, interval, cancel) {
                                     Err(_) if cancel.stopped() => break 'frames,
                                     picture => picture?,
                                 };

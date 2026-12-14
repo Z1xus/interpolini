@@ -191,13 +191,26 @@ impl Source {
     }
 
     pub fn at(&mut self, seconds: f64, cancel: &Cancel) -> Result<Picture> {
+        self.at_interval(seconds, 0.0, cancel)
+    }
+
+    pub(crate) fn at_interval(
+        &mut self,
+        seconds: f64,
+        interval: f64,
+        cancel: &Cancel,
+    ) -> Result<Picture> {
         let graph = match &self.kind {
             Kind::Clip(graph) => graph,
             Kind::Still(picture) => return Ok(Picture(share(picture))),
         };
         let n = graph.info.number(seconds);
         if !matches!(&self.held, Some(held) if held.0 == n) {
-            let step = self.cache.as_ref().map_or(1, |cache| cache.form.every);
+            let step = if interval > 0.0 {
+                (graph.info.number(seconds + interval) - n).max(1)
+            } else {
+                self.cache.as_ref().map_or(1, |cache| cache.form.every)
+            };
             self.held = Some((n, graph.frame(n, step, cancel)?));
         }
         Ok(Picture(share(&self.held.as_ref().ok_or("no picture")?.1)))

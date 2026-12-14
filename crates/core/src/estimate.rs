@@ -211,7 +211,10 @@ pub fn estimate(
                     let time = (start + time * job.speed)
                         .min(end - f64::from(FRAMES) * step)
                         .max(start);
-                    let picture = |n| Ok(source.at(time + f64::from(n) * step, cancel)?.0);
+                    let picture = |n| {
+                        let time = time + f64::from(n) * step;
+                        Ok(source.at_interval(time, step, cancel)?.0)
+                    };
                     rates.push(grow * encode(meta, out, coder, setup, packed, picture, cancel)?);
                 }
                 Ok(())
