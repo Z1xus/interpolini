@@ -253,7 +253,11 @@ impl Graph {
         };
         let blend = blend(&feed, &meta, weights, blending, *blended && fused == Fused::None);
         if *blended {
-            let suffix = if fused == Fused::Gpu { " on the gpu" } else { "" };
+            let suffix = match fused {
+                Fused::Gpu => " in open-svpflow (auto)",
+                Fused::Cpu => " in open-svpflow (cpu)",
+                Fused::None => "",
+            };
             sink(Event::Info(format!(
                 "blending {} frames to {} fps{suffix}",
                 weights.len(),
