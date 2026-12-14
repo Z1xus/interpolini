@@ -97,57 +97,50 @@ pub fn differences(clip: &Path, from: f64, to: f64, cancel: &Cancel) -> Result<V
     let rate = fps.0 as f64 / fps.1 as f64;
     let (start, end) = ((from * rate) as i32, ((to * rate) as i32).min(frames));
     let span = (end - start).max(0);
-    if span <= SAMPLE * SPOTS {
-        if span <= 1 {
-            return Ok(vec![Vec::new()]);
-        }
-        let mut pictures = [vec![0u8; bytes], vec![0u8; bytes]];
-        let mut row = Vec::with_capacity((span - 1) as usize);
-        for step in 0..span {
-            cancel.check()?;
-            probe.luma_sampled(start + step, STEP, &mut pictures[step as usize % 2])?;
-            if step > 0 {
-                row.push(distance(&pictures[0], &pictures[1]) as f32 / denom);
-            }
-        }
-        return Ok(vec![row]);
+    if span <= 1 {
+        return Ok(vec![Vec::new()]);
     }
-    let threads = (budget::own().min(budget::useful(meta.height)) / SPOTS as usize).max(1);
-    let third = span / SPOTS;
-    let mut probe = Some(probe);
-    let tasks: Vec<_> = (0..SPOTS)
-        .map(|spot| {
-            let zone_start = start + spot * third;
-            let zone_end = if spot + 1 == SPOTS {
-                end
-            } else {
-                start + (spot + 1) * third
-            };
-            let first = zone_start + (zone_end - zone_start - SAMPLE) / 2;
-            (
-                first..(first + SAMPLE).min(zone_end),
-                if spot == 0 { probe.take() } else { None },
-            )
-        })
-        .collect();
-    let run = |(range, reused): (std::ops::Range<i32>, Option<Decoder>)| -> Result<Vec<f32>> {
-        let mut decoder = match reused {
-            Some(decoder) => decoder,
-            None => Decoder::threaded(clip, threads)?.following(&Follow::new(cancel)),
-        };
+    let sample = |decoder: &mut Decoder, range: std::ops::Range<i32>| -> Result<Vec<f32>> {
         let mut pictures = [vec![0u8; bytes], vec![0u8; bytes]];
-        let len = (range.end - range.start).max(0);
-        let mut row = Vec::with_capacity(len.saturating_sub(1) as usize);
-        for step in 0..len {
+        let mut row = Vec::with_capacity(range.len().saturating_sub(1));
+        for (step, n) in range.enumerate() {
             cancel.check()?;
-            decoder.luma_sampled(range.start + step, STEP, &mut pictures[step as usize % 2])?;
+            decoder.luma_sampled(n, STEP, &mut pictures[step % 2])?;
             if step > 0 {
                 row.push(distance(&pictures[0], &pictures[1]) as f32 / denom);
             }
         }
         Ok(row)
     };
-    budget::install(|| tasks.into_par_iter().map(run).collect())
+    if span <= SAMPLE * SPOTS {
+        return Ok(vec![sample(&mut probe, start..end)?]);
+    }
+    let third = span / SPOTS;
+    let ranges = (0..SPOTS).map(|spot| {
+        let left = start + spot * third;
+        let right = if spot + 1 == SPOTS { end } else { left + third };
+        let first = left + (right - left - SAMPLE) / 2;
+        first..first + SAMPLE
+    });
+    let cores = budget::own().min(budget::useful(meta.height));
+    if third - SAMPLE < crate::decode::NEAR || cores < SPOTS as usize {
+        return ranges.map(|range| sample(&mut probe, range)).collect();
+    }
+    let threads = cores / SPOTS as usize;
+    let mut probe = Some(probe);
+    let tasks: Vec<_> = ranges.map(|range| (range, probe.take())).collect();
+    budget::install(|| {
+        tasks
+            .into_par_iter()
+            .map(|(range, reused)| {
+                let mut decoder = match reused {
+                    Some(decoder) => decoder,
+                    None => Decoder::threaded(clip, threads)?.following(&Follow::new(cancel)),
+                };
+                sample(&mut decoder, range)
+            })
+            .collect()
+    })
 }
 
 fn gap(differences: &[Vec<f32>]) -> f32 {

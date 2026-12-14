@@ -491,7 +491,7 @@ pub(crate) const PAST: usize = 16;
 const HISTORY: usize = 192 << 20;
 pub(crate) const REFERENCES: usize = 16;
 // a shorter step forward is decoded through, a longer one seeks
-const NEAR: i32 = 64;
+pub(crate) const NEAR: i32 = 64;
 // the frames the gpu has in flight
 const FLIGHT: usize = 4;
 

@@ -238,7 +238,11 @@ fn encode(
             sink(Event::Start { clip: index });
         }
         let mut config = job.config.retimed(job.speed);
-        if config.dedup.enabled && config.dedup.threshold == 0.0 && !probes[clip].still {
+        if config.dedup.enabled
+            && config.dedup.threshold == 0.0
+            && config.dedup.repeats > 0.0
+            && !probes[clip].still
+        {
             let (from, to) = job.cut.unwrap_or((0.0, f64::MAX));
             let share = config.dedup.repeats / 100.0;
             config.dedup.threshold = threshold(&differences(&job.clip, from, to, cancel)?, share);
