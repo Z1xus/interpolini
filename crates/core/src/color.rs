@@ -186,101 +186,43 @@ unsafe fn turn_chroma_row_avx2(
     cos: i32,
     sin: i32,
 ) {
-    use std::arch::x86_64::{
-        _mm_loadl_epi64, _mm_storeu_si128, _mm256_add_epi32, _mm256_castsi256_si128,
-        _mm256_cvtepu8_epi32, _mm256_max_epi32, _mm256_min_epi32, _mm256_mullo_epi32,
-        _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32,
-        _mm256_setzero_si256, _mm256_srai_epi32, _mm256_sub_epi32,
-    };
+    use std::arch::x86_64::*;
     let len = u_in.len();
-    let c128 = _mm256_set1_epi32(128);
-    let c255 = _mm256_set1_epi32(255);
-    let zero = _mm256_setzero_si256();
-    let vcos = _mm256_set1_epi32(cos);
-    let vsin = _mm256_set1_epi32(sin);
+    let center = _mm256_set1_epi32(128);
+    let (c, s) = (_mm256_set1_epi32(cos), _mm256_set1_epi32(sin));
     let mut x = 0;
     while x + 16 <= len {
         unsafe {
-            let cb0 = _mm256_sub_epi32(
-                _mm256_cvtepu8_epi32(_mm_loadl_epi64(u_in.as_ptr().add(x).cast())),
-                c128,
-            );
-            let cr0 = _mm256_sub_epi32(
-                _mm256_cvtepu8_epi32(_mm_loadl_epi64(v_in.as_ptr().add(x).cast())),
-                c128,
-            );
-            let cb1 = _mm256_sub_epi32(
-                _mm256_cvtepu8_epi32(_mm_loadl_epi64(u_in.as_ptr().add(x + 8).cast())),
-                c128,
-            );
-            let cr1 = _mm256_sub_epi32(
-                _mm256_cvtepu8_epi32(_mm_loadl_epi64(v_in.as_ptr().add(x + 8).cast())),
-                c128,
-            );
-            let nu0 = _mm256_min_epi32(
-                _mm256_max_epi32(
-                    _mm256_add_epi32(
-                        _mm256_srai_epi32::<16>(_mm256_sub_epi32(
-                            _mm256_mullo_epi32(cb0, vcos),
-                            _mm256_mullo_epi32(cr0, vsin),
-                        )),
-                        c128,
-                    ),
-                    zero,
-                ),
-                c255,
-            );
-            let nu1 = _mm256_min_epi32(
-                _mm256_max_epi32(
-                    _mm256_add_epi32(
-                        _mm256_srai_epi32::<16>(_mm256_sub_epi32(
-                            _mm256_mullo_epi32(cb1, vcos),
-                            _mm256_mullo_epi32(cr1, vsin),
-                        )),
-                        c128,
-                    ),
-                    zero,
-                ),
-                c255,
-            );
-            let nv0 = _mm256_min_epi32(
-                _mm256_max_epi32(
-                    _mm256_add_epi32(
-                        _mm256_srai_epi32::<16>(_mm256_add_epi32(
-                            _mm256_mullo_epi32(cb0, vsin),
-                            _mm256_mullo_epi32(cr0, vcos),
-                        )),
-                        c128,
-                    ),
-                    zero,
-                ),
-                c255,
-            );
-            let nv1 = _mm256_min_epi32(
-                _mm256_max_epi32(
-                    _mm256_add_epi32(
-                        _mm256_srai_epi32::<16>(_mm256_add_epi32(
-                            _mm256_mullo_epi32(cb1, vsin),
-                            _mm256_mullo_epi32(cr1, vcos),
-                        )),
-                        c128,
-                    ),
-                    zero,
-                ),
-                c255,
-            );
-            let u16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(nu0, nu1));
-            let u8 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(u16, u16));
-            let v16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(nv0, nv1));
-            let v8 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(v16, v16));
-            _mm_storeu_si128(
-                u_out.as_mut_ptr().add(x).cast(),
-                _mm256_castsi256_si128(u8),
-            );
-            _mm_storeu_si128(
-                v_out.as_mut_ptr().add(x).cast(),
-                _mm256_castsi256_si128(v8),
-            );
+            let rotate = |at| {
+                let load = |row: &[u8]| {
+                    let bytes = _mm_loadl_epi64(row.as_ptr().add(at).cast());
+                    _mm256_sub_epi32(_mm256_cvtepu8_epi32(bytes), center)
+                };
+                let (u, v) = (load(u_in), load(v_in));
+                let shift = |v| _mm256_add_epi32(_mm256_srai_epi32::<16>(v), center);
+                (
+                    shift(_mm256_sub_epi32(
+                        _mm256_mullo_epi32(u, c),
+                        _mm256_mullo_epi32(v, s),
+                    )),
+                    shift(_mm256_add_epi32(
+                        _mm256_mullo_epi32(u, s),
+                        _mm256_mullo_epi32(v, c),
+                    )),
+                )
+            };
+            let (u0, v0) = rotate(x);
+            let (u1, v1) = rotate(x + 8);
+            let store = |row: &mut [u8], lo, hi| {
+                let words = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(lo, hi));
+                let bytes = _mm_packus_epi16(
+                    _mm256_castsi256_si128(words),
+                    _mm256_extracti128_si256::<1>(words),
+                );
+                _mm_storeu_si128(row.as_mut_ptr().add(x).cast(), bytes);
+            };
+            store(u_out, u0, u1);
+            store(v_out, v0, v1);
         }
         x += 16;
     }
@@ -289,6 +231,26 @@ unsafe fn turn_chroma_row_avx2(
         let cr = i32::from(v_in[i]) - 128;
         u_out[i] = (((cb * cos - cr * sin) >> 16) + 128).clamp(0, 255) as u8;
         v_out[i] = (((cb * sin + cr * cos) >> 16) + 128).clamp(0, 255) as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+unsafe fn map_luma_wide(table: &[u8; 256], source: &[u8], target: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let load = |i| unsafe { _mm512_loadu_si512(table.as_ptr().add(i).cast()) };
+    let (a, b, c, d) = (load(0), load(64), load(128), load(192));
+    let (input, rest) = source.as_chunks::<64>();
+    let (output, tail) = target.as_chunks_mut::<64>();
+    for (src, dst) in input.iter().zip(output) {
+        let v = unsafe { _mm512_loadu_si512(src.as_ptr().cast()) };
+        let lo = _mm512_permutex2var_epi8(a, v, b);
+        let hi = _mm512_permutex2var_epi8(c, v, d);
+        let bytes = _mm512_mask_blend_epi8(_mm512_movepi8_mask(v), lo, hi);
+        unsafe { _mm512_storeu_si512(dst.as_mut_ptr().cast(), bytes) };
+    }
+    for (out, &pixel) in tail.iter_mut().zip(rest) {
+        *out = table[usize::from(pixel)];
     }
 }
 
@@ -454,7 +416,11 @@ impl Grade {
             };
             unsafe { std::slice::from_raw_parts_mut(raw.data[plane], strides[plane] * rows) }
         });
-        let piece = budget::piece(height);
+        let mut piece = budget::piece(height);
+        if self.baked.is_none() {
+            let samples = if yuv444 { width * 2 } else { width };
+            piece = piece.max(512_000_usize.div_ceil(samples));
+        }
         if yuv444 {
             budget::install(|| {
                 y.par_chunks_mut(strides[0])
@@ -503,6 +469,14 @@ impl Grade {
     fn map_luma(&self, source: &[u8], target: &mut [u8]) {
         if self.luma_identity {
             target.copy_from_slice(source);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512vbmi")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512f")
+        {
+            unsafe { map_luma_wide(&self.luma, source, target) };
             return;
         }
         for (target, &source) in target.iter_mut().zip(source) {
