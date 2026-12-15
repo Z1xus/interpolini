@@ -31,6 +31,7 @@ pub struct Meta {
     pub codec: &'static str,
     // the color planes are as large as the picture
     pub yuv444: bool,
+    pub depth: u8,
     // the display matrix turns or flips the picture
     pub matrix: Option<[u8; 36]>,
     pub cropped: bool,
@@ -84,16 +85,25 @@ impl Meta {
             still: false,
             codec: "",
             yuv444: false,
+            depth: 8,
             matrix: None,
             cropped: false,
         }
     }
 
     pub fn pixel(&self) -> Pixel {
-        match self.yuv444 {
-            true => Pixel::YUV444P,
-            false => Pixel::YUV420P,
+        match (self.depth, self.yuv444) {
+            (10, false) => Pixel::YUV420P10LE,
+            (10, true) => Pixel::YUV444P10LE,
+            (16, false) => Pixel::YUV420P16LE,
+            (16, true) => Pixel::YUV444P16LE,
+            (_, true) => Pixel::YUV444P,
+            (_, false) => Pixel::YUV420P,
         }
+    }
+
+    pub fn bt2020(&self) -> bool {
+        matches!(self.space, color::Space::BT2020NCL | color::Space::BT2020CL)
     }
 
     // the step from a luma size to a color plane size
@@ -115,6 +125,7 @@ impl Meta {
 
     pub fn tags(&self) -> (ffi::AVColorSpace, ffi::AVColorRange) {
         let space = match self.bt601() {
+            _ if self.bt2020() => self.space.into(),
             true => ffi::AVColorSpace::AVCOL_SPC_SMPTE170M,
             false => ffi::AVColorSpace::AVCOL_SPC_BT709,
         };
@@ -126,7 +137,9 @@ impl Meta {
     }
 
     pub fn yuv(&self, color: [u8; 3]) -> [u8; 3] {
-        let (kr, kb) = if self.bt601() {
+        let (kr, kb) = if self.bt2020() {
+            (0.2627, 0.0593)
+        } else if self.bt601() {
             (0.299, 0.114)
         } else {
             (0.2126, 0.0722)
@@ -160,7 +173,9 @@ impl Meta {
         if raw.is_null() {
             return Err("not enough memory".into());
         }
-        let standard = if self.bt601() {
+        let standard = if self.bt2020() {
+            ffi::SWS_CS_BT2020
+        } else if self.bt601() {
             ffi::SWS_CS_ITU601
         } else {
             ffi::SWS_CS_ITU709
@@ -278,6 +293,7 @@ pub struct Probe {
     // an image has no length and no frame rate
     pub still: bool,
     pub yuv444: bool,
+    pub depth: u8,
     pub layout: u64,
 }
 
@@ -311,6 +327,7 @@ fn stream_probe(path: &Path, input: &format::context::Input) -> Result<Option<Pr
             height: 0,
             still: false,
             yuv444: false,
+            depth: 8,
             layout: 0,
         }));
     };
@@ -374,6 +391,7 @@ fn stream_probe(path: &Path, input: &format::context::Input) -> Result<Option<Pr
         height,
         still,
         yuv444,
+        depth: desc.comp[0].depth.clamp(8, 16) as u8,
         layout: 0,
     }))
 }
@@ -433,6 +451,7 @@ pub fn probe(path: &Path) -> Result<Probe> {
                 height: meta.map_or(0, |meta| meta.height),
                 still: meta.is_some_and(|meta| meta.still),
                 yuv444: meta.is_some_and(|meta| meta.yuv444),
+                depth: meta.map_or(8, |meta| meta.depth),
                 layout: 0,
             }
         }
@@ -547,8 +566,36 @@ fn whole(format: Pixel) -> bool {
         .is_some_and(|descriptor| descriptor.log2_chroma_w == 0 && descriptor.log2_chroma_h == 0)
 }
 
+pub(crate) fn working_depth(bits: i32) -> u8 {
+    match bits {
+        ..=8 => 8,
+        9..=10 => 10,
+        _ => 16,
+    }
+}
+
+pub fn depth(format: Pixel) -> u8 {
+    let descriptor = unsafe { ffi::av_pix_fmt_desc_get(format.into()).as_ref() };
+    descriptor.map_or(8, |desc| working_depth(desc.comp[0].depth))
+}
+
+pub fn words(bytes: &[u8]) -> &[u16] {
+    let (left, samples, right) = unsafe { bytes.align_to::<u16>() };
+    assert!(left.is_empty() && right.is_empty());
+    samples
+}
+
+pub fn words_mut(bytes: &mut [u8]) -> &mut [u16] {
+    let (left, samples, right) = unsafe { bytes.align_to_mut::<u16>() };
+    assert!(left.is_empty() && right.is_empty());
+    samples
+}
+
 pub fn yuv444(format: Pixel) -> bool {
-    matches!(format, Pixel::YUV444P | Pixel::YUVJ444P)
+    matches!(
+        format,
+        Pixel::YUV444P | Pixel::YUVJ444P | Pixel::YUV444P10LE | Pixel::YUV444P16LE
+    )
 }
 
 // the pictures that go through as they are, in the planes of the pipeline
@@ -557,7 +604,12 @@ fn native(format: Pixel, full: bool) -> bool {
         true => yuv444(format),
         false => matches!(
             format,
-            Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::P010LE | Pixel::YUV420P10LE
+            Pixel::YUV420P
+                | Pixel::YUVJ420P
+                | Pixel::NV12
+                | Pixel::P010LE
+                | Pixel::YUV420P10LE
+                | Pixel::YUV420P16LE
         ),
     }
 }
@@ -723,60 +775,6 @@ fn unpack_p010_y_row_neon(src: &[u8], dst: &mut [u8]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_p010_uv_row_avx2(src: &[u8], u: &mut [u8], v: &mut [u8]) {
-    use std::arch::x86_64::{
-        _mm_storeu_si128, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
-        _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_setr_epi8, _mm256_shuffle_epi8,
-        _mm256_srli_epi16,
-    };
-    let width = u.len();
-    let shuf = _mm256_setr_epi8(
-        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5,
-        7, 9, 11, 13, 15,
-    );
-    let mut x = 0;
-    while x + 16 <= width {
-        unsafe {
-            let a = _mm256_srli_epi16::<8>(_mm256_loadu_si256(src.as_ptr().add(x * 4).cast()));
-            let b = _mm256_srli_epi16::<8>(_mm256_loadu_si256(src.as_ptr().add(x * 4 + 32).cast()));
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(a, b));
-            let sep = _mm256_shuffle_epi8(packed, shuf);
-            let ord = _mm256_permute4x64_epi64::<0xD8>(sep);
-            _mm_storeu_si128(u.as_mut_ptr().add(x).cast(), _mm256_castsi256_si128(ord));
-            _mm_storeu_si128(
-                v.as_mut_ptr().add(x).cast(),
-                _mm256_extracti128_si256::<1>(ord),
-            );
-        }
-        x += 16;
-    }
-    for i in x..width {
-        u[i] = src[i * 4 + 1];
-        v[i] = src[i * 4 + 3];
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn unpack_p010_uv_row_neon(src: &[u8], u: &mut [u8], v: &mut [u8]) {
-    use std::arch::aarch64::{vld4q_u8, vst1q_u8};
-    let width = u.len();
-    let mut x = 0;
-    while x + 16 <= width {
-        unsafe {
-            let quad = vld4q_u8(src.as_ptr().add(x * 4));
-            vst1q_u8(u.as_mut_ptr().add(x), quad.1);
-            vst1q_u8(v.as_mut_ptr().add(x), quad.3);
-        }
-        x += 16;
-    }
-    for i in x..width {
-        u[i] = src[i * 4 + 1];
-        v[i] = src[i * 4 + 3];
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
 unsafe fn unpack_p10_plane_row_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::{
         _mm256_loadu_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_srli_epi16,
@@ -831,68 +829,25 @@ fn unpack(picture: &frame::Video, meta: &Meta, planes: [*mut u8; 3], strides: [i
     let avx2 = std::arch::is_x86_feature_detected!("avx2");
     if picture.format() == Pixel::P010LE {
         for y in 0..height {
-            let src = &row(picture, 0, y)[..width * 2];
-            let dst = target(0, y, width);
-            #[cfg(target_arch = "x86_64")]
-            if avx2 {
-                unsafe { unpack_p010_y_row_avx2(src, dst) };
-                continue;
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                unpack_p010_y_row_neon(src, dst);
-                continue;
-            }
-            #[allow(unreachable_code)]
-            for (i, dst) in dst.iter_mut().enumerate() {
-                *dst = src[i * 2 + 1];
+            let src = words(&row(picture, 0, y)[..width * 2]);
+            let dst = words_mut(target(0, y, width * 2));
+            for (dst, &src) in dst.iter_mut().zip(src) {
+                *dst = src >> 6;
             }
         }
         for y in 0..ch {
-            let src = &row(picture, 1, y)[..cw * 4];
-            let (u, v) = (target(1, y, cw), target(2, y, cw));
-            #[cfg(target_arch = "x86_64")]
-            if avx2 {
-                unsafe { unpack_p010_uv_row_avx2(src, u, v) };
-                continue;
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                unpack_p010_uv_row_neon(src, u, v);
-                continue;
-            }
-            #[allow(unreachable_code)]
-            for i in 0..cw {
-                u[i] = src[i * 4 + 1];
-                v[i] = src[i * 4 + 3];
+            let src = words(&row(picture, 1, y)[..cw * 4]);
+            let u = words_mut(target(1, y, cw * 2));
+            let v = words_mut(target(2, y, cw * 2));
+            for ((pair, u), v) in src.as_chunks::<2>().0.iter().zip(u).zip(v) {
+                *u = pair[0] >> 6;
+                *v = pair[1] >> 6;
             }
         }
         return;
     }
-    if picture.format() == Pixel::YUV420P10LE {
-        for (plane, (w, h)) in [(0, (width, height)), (1, (cw, ch)), (2, (cw, ch))] {
-            for y in 0..h {
-                let src = &row(picture, plane, y)[..w * 2];
-                let dst = target(plane, y, w);
-                #[cfg(target_arch = "x86_64")]
-                if avx2 {
-                    unsafe { unpack_p10_plane_row_avx2(src, dst) };
-                    continue;
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    unpack_p10_plane_row_neon(src, dst);
-                    continue;
-                }
-                #[allow(unreachable_code)]
-                for (i, dst) in dst.iter_mut().enumerate() {
-                    let pos = i * 2;
-                    *dst = (u16::from_le_bytes([src[pos], src[pos + 1]]) >> 2).min(255) as u8;
-                }
-            }
-        }
-        return;
-    }
+    let bytes = if meta.depth > 8 { 2 } else { 1 };
+    let (width, cw) = (width * bytes, cw * bytes);
     if picture.stride(0) == width && strides[0] == width as isize {
         let len = width * height;
         unsafe { std::slice::from_raw_parts_mut(planes[0], len) }
@@ -939,10 +894,7 @@ fn unpack(picture: &frame::Video, meta: &Meta, planes: [*mut u8; 3], strides: [i
 }
 
 fn planar(picture: frame::Video, meta: &Meta) -> frame::Video {
-    if !matches!(
-        picture.format(),
-        Pixel::NV12 | Pixel::P010LE | Pixel::YUV420P10LE
-    ) {
+    if !matches!(picture.format(), Pixel::NV12 | Pixel::P010LE) {
         return picture;
     }
     let planar = frame::Video::new(meta.pixel(), meta.width, meta.height);
@@ -956,10 +908,12 @@ fn planar(picture: frame::Video, meta: &Meta) -> frame::Video {
 fn same(gpu: &frame::Video, cpu: &frame::Video) -> bool {
     let shift = usize::from(!yuv444(cpu.format()));
     (gpu.width(), gpu.height()) == (cpu.width(), cpu.height())
+        && depth(gpu.format()) == depth(cpu.format())
         && yuv444(gpu.format()) == yuv444(cpu.format())
         && (0..3).all(|plane| {
             let shift = if plane == 0 { 0 } else { shift };
-            let width = cpu.width() as usize >> shift;
+            let width =
+                (cpu.width() as usize >> shift) * if depth(cpu.format()) > 8 { 2 } else { 1 };
             let height = cpu.height() as usize >> shift;
             (0..height).all(|y| row(gpu, plane, y)[..width] == row(cpu, plane, y)[..width])
         })
@@ -1050,8 +1004,8 @@ impl Decoder {
                 let mut decoder = Self::start(path, |_, _, _| threads, Some(Arc::clone(&device)))
                     .ok()?
                     .shrink(by);
-                let picture = decoder.picture(0).ok()?;
                 decoder.meta = cpu.meta;
+                let picture = decoder.picture(0).ok()?;
                 same(&picture, &reference).then_some(decoder)
             })
         });
@@ -1198,6 +1152,7 @@ impl Decoder {
             still,
             codec: decoder.id().name(),
             yuv444: whole(format),
+            depth: depth(format),
             matrix: matrix(&stream),
             cropped: decoder.width() % 2 + decoder.height() % 2 > 0,
         };
@@ -1391,7 +1346,11 @@ impl Decoder {
     fn scaler(&mut self) -> Result<Option<&mut Scale>> {
         let (format, width, height) =
             (self.frame.format(), self.frame.width(), self.frame.height());
-        if native(format, self.meta.yuv444) && self.by == 1 && (width, height) == self.full {
+        if native(format, self.meta.yuv444)
+            && depth(format) == self.meta.depth
+            && self.by == 1
+            && (width, height) == self.full
+        {
             return Ok(None);
         }
         // a clip can change its size or format midway, and shrink changes the size of the output
@@ -1650,7 +1609,14 @@ impl Decoder {
             let strides = [0, 1, 2].map(|plane| raw.linesize[plane] as isize);
             decoder.store([raw.data[0], raw.data[1], raw.data[2]], strides)?;
             for (dst_row, y) in out.chunks_exact_mut(width).zip((0..height).step_by(step)) {
-                dst_row.copy_from_slice(&row(&picture, 0, y)[..width]);
+                let src = row(&picture, 0, y);
+                if decoder.meta.depth > 8 {
+                    for (dst, &v) in dst_row.iter_mut().zip(words(&src[..2 * width])) {
+                        *dst = (v >> (decoder.meta.depth - 8)) as u8;
+                    }
+                } else {
+                    dst_row.copy_from_slice(&src[..width]);
+                }
             }
             Ok(())
         })
@@ -1748,7 +1714,7 @@ impl Ahead {
     pub fn raw(&self, n: i32) -> Result<frame::Video> {
         let picture = self.decoded(n)?;
         Ok(match picture.format() {
-            Pixel::P010LE | Pixel::YUV420P10LE => planar(picture, &self.meta),
+            Pixel::P010LE => planar(picture, &self.meta),
             _ => picture,
         })
     }

@@ -70,6 +70,7 @@ impl Encoder {
         } else {
             luma + luma / 2
         };
+        let bytes = bytes * if self.depth > 8 { 2 } else { 1 };
         let room = budget::bytes(budget::current()) / 4 / bytes.max(1);
         let frames = frames as usize;
         let limit = (room / 48).min(frames / 96);

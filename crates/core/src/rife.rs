@@ -165,7 +165,7 @@ pub struct Rife {
     // the radius of the blend that reads this clip, and the frame rates around it
     blend: Option<(i64, i64, i64)>,
     last: i32,
-    width: usize,
+    row_bytes: usize,
     height: usize,
     chroma: usize,
 }
@@ -249,7 +249,28 @@ impl Rife {
         let (width, height) = (width as i32, height as i32);
         let guard = tensorrt.then(|| wait(sink, cancel)).transpose()?;
         let raw = engine.raw;
-        let ready = unsafe { (api.prepare)(raw, width, height, bt601, full, yuv444, report, user) };
+        type PrepareDepth =
+            unsafe extern "C" fn(Raw, i32, i32, i32, i32, i32, i32, Report, Raw) -> i32;
+        let ready = if meta.depth > 8 || meta.bt2020() {
+            let prepare = unsafe { api._library.get::<PrepareDepth>(b"rife_prepare_depth\0") }
+                .map_err(|_| "update the RIFE plugin for high bit depth and BT.2020")?;
+            let matrix = if meta.bt2020() { 2 } else { bt601 };
+            unsafe {
+                prepare(
+                    raw,
+                    width,
+                    height,
+                    matrix,
+                    full,
+                    yuv444,
+                    i32::from(meta.depth),
+                    report,
+                    user,
+                )
+            }
+        } else {
+            unsafe { (api.prepare)(raw, width, height, bt601, full, yuv444, report, user) }
+        };
         drop(guard);
         if ready != 0 {
             drop(engine);
@@ -266,7 +287,7 @@ impl Rife {
         let from = source.shape();
         let step = (from.fps.0, from.fps.1 * i64::from(fps));
         let shape = Shape {
-            deep: false,
+            depth: meta.depth,
             yuv444: meta.yuv444,
             width: width as u32,
             height: height as u32,
@@ -283,7 +304,7 @@ impl Rife {
             step,
             blend,
             last: from.frames - 1,
-            width: width as usize,
+            row_bytes: width as usize * if meta.depth > 8 { 2 } else { 1 },
             height: height as usize,
             chroma: meta.shift(),
         };
@@ -337,9 +358,9 @@ impl Map for Rife {
         let first = inputs.first().ok_or("no source frame")?;
         let Some(second) = inputs
             .get(1)
-            .filter(|second| !first.identical(second, self.width, self.height, self.chroma))
+            .filter(|second| !first.identical(second, self.row_bytes, self.height, self.chroma))
         else {
-            first.copy(planes, strides, self.width, self.height, self.chroma);
+            first.copy(planes, strides, self.row_bytes, self.height, self.chroma);
             return Ok(());
         };
         let first = Picture::of(first, index);

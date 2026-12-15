@@ -11,6 +11,8 @@ use crate::{Error, Result};
 
 const YUV420P8: i32 = 0;
 const YUV444P8: i32 = 1;
+const YUV420P10: i32 = 2;
+const YUV444P10: i32 = 5;
 const YUV420P16: i32 = 3;
 const YUV444P16: i32 = 4;
 
@@ -272,7 +274,7 @@ impl Frame {
 }
 
 pub struct Shape {
-    pub deep: bool,
+    pub depth: u8,
     pub yuv444: bool,
     pub width: u32,
     pub height: u32,
@@ -283,11 +285,13 @@ pub struct Shape {
 impl Shape {
     fn info(&self) -> VideoInfo {
         VideoInfo {
-            format: match (self.deep, self.yuv444) {
-                (false, false) => YUV420P8,
-                (false, true) => YUV444P8,
-                (true, false) => YUV420P16,
-                (true, true) => YUV444P16,
+            format: match (self.depth, self.yuv444) {
+                (10, false) => YUV420P10,
+                (10, true) => YUV444P10,
+                (16, false) => YUV420P16,
+                (16, true) => YUV444P16,
+                (_, false) => YUV420P8,
+                (_, true) => YUV444P8,
             },
             width: self.width as i32,
             height: self.height as i32,
@@ -576,8 +580,12 @@ impl Clip {
         let mut info = VideoInfo::default();
         unsafe { (self.svp.api.clip_info)(self.raw, &raw mut info) };
         Shape {
-            deep: matches!(info.format, YUV420P16 | YUV444P16),
-            yuv444: matches!(info.format, YUV444P8 | YUV444P16),
+            depth: match info.format {
+                YUV420P10 | YUV444P10 => 10,
+                YUV420P16 | YUV444P16 => 16,
+                _ => 8,
+            },
+            yuv444: matches!(info.format, YUV444P8 | YUV444P10 | YUV444P16),
             width: info.width as u32,
             height: info.height as u32,
             fps: (info.fps_num, info.fps_den),

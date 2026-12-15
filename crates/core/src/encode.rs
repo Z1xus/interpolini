@@ -371,7 +371,12 @@ fn surfaces(
         }
         let context = (*frames).data.cast::<ffi::AVHWFramesContext>();
         (*context).format = format.into();
-        (*context).sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
+        (*context).sw_format = if meta.depth > 8 {
+            Pixel::P010LE
+        } else {
+            Pixel::NV12
+        }
+        .into();
         (*context).width = meta.width as i32;
         (*context).height = meta.height as i32;
         let code = ffi::av_hwframe_ctx_init(frames);
@@ -665,18 +670,37 @@ pub(crate) fn context(
             .ok()?;
         video.set_width(meta.width);
         video.set_height(meta.height);
-        let yuv444 = codec
-            .video()
-            .ok()
-            .and_then(|video| video.formats())
-            .is_some_and(|mut formats| formats.any(|format| format == Pixel::YUV444P));
-        let format = match name.rsplit('_').next() {
-            Some("qsv") => Pixel::NV12,
-            Some("vaapi") => Pixel::VAAPI,
-            Some("vulkan") => Pixel::VULKAN,
-            _ if meta.yuv444 && yuv444 => Pixel::YUV444P,
-            _ => Pixel::YUV420P,
+        let supports = |pixel| {
+            codec
+                .video()
+                .ok()
+                .and_then(|video| video.formats())
+                .is_none_or(|mut formats| formats.any(|format| format == pixel))
         };
+        let format = match name.rsplit('_').next() {
+            Some("vaapi") if !meta.yuv444 => Pixel::VAAPI,
+            Some("vulkan") if !meta.yuv444 => Pixel::VULKAN,
+            Some("qsv") if !meta.yuv444 && meta.depth == 8 => Pixel::NV12,
+            Some("nvenc") if meta.depth > 8 && meta.yuv444 => Pixel::YUV444P16LE,
+            _ if meta.depth > 8 => {
+                let formats = match (meta.yuv444, meta.depth) {
+                    (true, 16) => &[Pixel::YUV444P16LE, Pixel::YUV444P12LE, Pixel::YUV444P10LE][..],
+                    (false, 16) => &[
+                        Pixel::YUV420P16LE,
+                        Pixel::YUV420P12LE,
+                        Pixel::YUV420P10LE,
+                        Pixel::P010LE,
+                    ],
+                    (true, _) => &[Pixel::YUV444P10LE, Pixel::YUV444P16LE],
+                    (false, _) => &[Pixel::YUV420P10LE, Pixel::P010LE],
+                };
+                formats.iter().copied().find(|&format| supports(format))?
+            }
+            _ => meta.pixel(),
+        };
+        if !supports(format) {
+            return None;
+        }
         video.set_format(format);
         if matches!(format, Pixel::VAAPI | Pixel::VULKAN) {
             if let Err(error) = surfaces(&mut video, meta, format, shared) {
@@ -810,6 +834,87 @@ fn pack_nv12_row(u: &[u8], v: &[u8], uv: &mut [u8], #[cfg(target_arch = "x86_64"
     }
 }
 
+fn pack_planar(src: &frame::Video, dst: &mut frame::Video, shift: i32) {
+    use crate::decode::{words, words_mut};
+    let subsampled = !crate::decode::yuv444(src.format());
+    for plane in 0..3 {
+        let sub = usize::from(plane != 0 && subsampled);
+        let width = src.width() as usize >> sub;
+        let height = src.height() as usize >> sub;
+        let (pitch, stride) = (src.stride(plane) / 2, dst.stride(plane) / 2);
+        let from = words(src.data(plane));
+        let to = words_mut(dst.data_mut(plane));
+        budget::install(|| {
+            from.par_chunks(pitch)
+                .zip(to.par_chunks_mut(stride))
+                .take(height)
+                .with_min_len(budget::piece(height))
+                .for_each(|(a, b)| {
+                    let samples = a[..width].iter().zip(&mut b[..width]);
+                    if shift > 0 {
+                        for (&v, d) in samples {
+                            *d = v << shift;
+                        }
+                    } else {
+                        let bias = 1 << (-shift - 1);
+                        for (&v, d) in samples {
+                            *d = v.saturating_add(bias) >> -shift;
+                        }
+                    }
+                })
+        });
+    }
+}
+
+fn pack_p010(src: &frame::Video, dst: &mut frame::Video) {
+    use crate::decode::{words, words_mut};
+    let (width, height) = (src.width() as usize, src.height() as usize);
+    let ten = src.format() == Pixel::YUV420P10LE;
+    let pack = |v: u16| {
+        if ten {
+            v << 6
+        } else {
+            v.saturating_add(32) & 0xffc0
+        }
+    };
+    let [sy, su, sv] = [0, 1, 2].map(|p| src.stride(p) / 2);
+    let [dy, duv] = [0, 1].map(|p| dst.stride(p) / 2);
+    let [y, u, v] = [0, 1, 2].map(|p| words(src.data(p)));
+    let (luma, chroma) = unsafe {
+        let raw = &*dst.as_ptr();
+        (
+            words_mut(std::slice::from_raw_parts_mut(raw.data[0], dy * height * 2)),
+            words_mut(std::slice::from_raw_parts_mut(raw.data[1], duv * height)),
+        )
+    };
+    budget::install(|| {
+        luma.par_chunks_mut(dy * 2)
+            .zip(chroma.par_chunks_mut(duv))
+            .enumerate()
+            .with_min_len(budget::piece(height / 2))
+            .for_each(|(row, (pair, uv))| {
+                for (offset, line) in pair.chunks_mut(dy).enumerate() {
+                    let from = &y[(row * 2 + offset) * sy..][..width];
+                    for (dst, &src) in line[..width].iter_mut().zip(from) {
+                        *dst = pack(src);
+                    }
+                }
+                let us = &u[row * su..][..width / 2];
+                let vs = &v[row * sv..][..width / 2];
+                for ((dst, &u), &v) in uv[..width]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(us)
+                    .zip(vs)
+                {
+                    dst[0] = pack(u);
+                    dst[1] = pack(v);
+                }
+            });
+    });
+}
+
 fn pack_nv12(src: &frame::Video, dst: &mut frame::Video) {
     let (width, height) = ((src.width() as usize) & !1, (src.height() as usize) & !1);
     let (cw, ch) = (width / 2, height / 2);
@@ -905,6 +1010,8 @@ impl FramePool {
 }
 
 enum Convert {
+    P010(FramePool),
+    Planar(FramePool, i32),
     Nv12(FramePool),
     Scale(Scaler, FramePool),
 }
@@ -924,6 +1031,7 @@ pub struct Encoder {
     busy: bool,
     pub name: String,
     pub yuv444: bool,
+    pub depth: u8,
     pub munch: Option<Munch>,
     held: Vec<[f32; 2]>,
     pub packets: [(u32, u64); 2],
@@ -987,30 +1095,38 @@ impl Encoder {
         };
         let mut open = |level| {
             ffmpeg_next::log::set_level(level);
-            names.iter().find_map(|&name| {
-                let packed = pack(name);
-                let mut tries = [meta, &plain]
-                    .into_iter()
-                    .take(1 + usize::from(meta.yuv444));
-                tries.find_map(|meta| {
-                    match context(name, meta, base, config, rate, header, packed)? {
-                        Ok(encoder) => Some((name, encoder)),
-                        Err(error) => {
-                            failure = error;
-                            None
-                        }
-                    }
+            let depths = [meta.depth, 8];
+            depths
+                .into_iter()
+                .take(1 + usize::from(meta.depth > 8))
+                .find_map(|depth| {
+                    names.iter().find_map(|&name| {
+                        let packed = pack(name);
+                        [meta, &plain]
+                            .into_iter()
+                            .take(1 + usize::from(meta.yuv444))
+                            .find_map(|shape| {
+                                let shape = Meta { depth, ..*shape };
+                                match context(name, &shape, base, config, rate, header, packed)? {
+                                    Ok(encoder) => Some((name, encoder, depth)),
+                                    Err(error) => {
+                                        failure = error;
+                                        None
+                                    }
+                                }
+                            })
+                    })
                 })
-            })
         };
         let opened = open(Level::Quiet).or_else(|| open(Level::Error));
         ffmpeg_next::log::set_level(Level::Error);
-        let (name, encoder) = opened.ok_or(failure)?;
+        let (name, encoder, depth) = opened.ok_or(failure)?;
         let _software = (name.starts_with("lib") && budget::current() == budget::Class::Render)
             .then(|| budget::SoftwareEncode::new(threads(name, meta.height)));
-        output
-            .add_stream(encoder::find_by_name(name))?
-            .set_parameters(&encoder);
+        let mut video = output.add_stream(encoder::find_by_name(name))?;
+        video.set_parameters(&encoder);
+        video.set_rate(base.invert());
+        video.set_avg_frame_rate(base.invert());
         if let Some(matrix) = meta.matrix {
             let stream = output.stream_mut(0).ok_or("no stream")?;
             let parameters = unsafe { &mut *stream.parameters().as_mut_ptr() };
@@ -1048,13 +1164,49 @@ impl Encoder {
             }
         };
         output.write_header()?;
-        // the gpu surfaces take nv12
         let target = match encoder.format() {
-            Pixel::NV12 | Pixel::VAAPI | Pixel::VULKAN => Pixel::NV12,
+            Pixel::VAAPI | Pixel::VULKAN if depth > 8 => Pixel::P010LE,
+            Pixel::VAAPI | Pixel::VULKAN => Pixel::NV12,
             format => format,
+        };
+        let depth = match target {
+            Pixel::YUV444P16LE if name.ends_with("_nvenc") => 10,
+            Pixel::YUV420P12LE | Pixel::YUV444P12LE => 12,
+            _ => crate::decode::depth(target),
         };
         let convert = if target == meta.pixel() {
             None
+        } else if target == Pixel::P010LE && meta.depth > 8 && !meta.yuv444 {
+            Some(Convert::P010(FramePool::new(
+                target,
+                meta.width,
+                meta.height,
+            )))
+        } else if meta.depth > 8
+            && matches!(
+                target,
+                Pixel::YUV444P10LE
+                    | Pixel::YUV444P12LE
+                    | Pixel::YUV444P16LE
+                    | Pixel::YUV420P10LE
+                    | Pixel::YUV420P12LE
+                    | Pixel::YUV420P16LE
+            )
+            && meta.yuv444
+                == matches!(
+                    target,
+                    Pixel::YUV444P10LE | Pixel::YUV444P12LE | Pixel::YUV444P16LE
+                )
+        {
+            let storage = if target == Pixel::YUV444P16LE {
+                16
+            } else {
+                depth
+            };
+            Some(Convert::Planar(
+                FramePool::new(target, meta.width, meta.height),
+                i32::from(storage) - i32::from(meta.depth),
+            ))
         } else if target == Pixel::NV12 && meta.pixel() == Pixel::YUV420P {
             Some(Convert::Nv12(FramePool::new(
                 Pixel::NV12,
@@ -1097,7 +1249,8 @@ impl Encoder {
             spare,
             busy: false,
             name: name.to_owned(),
-            yuv444: target == Pixel::YUV444P,
+            yuv444: crate::decode::yuv444(target) || target == Pixel::YUV444P12LE,
+            depth,
             munch: None,
             packets: [(0, 0); 2],
             shown: 0,
@@ -1195,7 +1348,12 @@ impl Encoder {
 
     fn release(&mut self, frame: frame::Video) {
         match &mut self.convert {
-            Some(Convert::Nv12(pool) | Convert::Scale(_, pool)) => pool.release(frame),
+            Some(
+                Convert::Planar(pool, _)
+                | Convert::P010(pool)
+                | Convert::Nv12(pool)
+                | Convert::Scale(_, pool),
+            ) => pool.release(frame),
             None => {}
         }
     }
@@ -1203,6 +1361,20 @@ impl Encoder {
     pub fn write(&mut self, mut picture: frame::Video, n: i32) -> Result<()> {
         let mut pooled = false;
         match &mut self.convert {
+            Some(Convert::Planar(pool, shift)) => {
+                let mut dst = pool.acquire();
+                pack_planar(&picture, &mut dst, *shift);
+                self.meta.tag(&mut dst);
+                picture = dst;
+                pooled = true;
+            }
+            Some(Convert::P010(pool)) => {
+                let mut dst = pool.acquire();
+                pack_p010(&picture, &mut dst);
+                self.meta.tag(&mut dst);
+                picture = dst;
+                pooled = true;
+            }
             Some(Convert::Nv12(pool)) if picture.format() != Pixel::NV12 => {
                 let mut dst = pool.acquire();
                 pack_nv12(&picture, &mut dst);

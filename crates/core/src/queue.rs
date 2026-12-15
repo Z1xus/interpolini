@@ -305,6 +305,13 @@ fn encode(
     }
     // one video in 4:4:4 makes the whole file 4:4:4, an image follows the videos
     meta.matrix = meta.matrix.filter(|_| timeline.is_none());
+    let input_depth = probes
+        .iter()
+        .filter(|probe| !probe.still)
+        .map(|probe| probe.depth)
+        .max()
+        .unwrap_or(meta.depth);
+    meta.depth = crate::decode::working_depth(i32::from(input_depth));
     meta.yuv444 = probes.iter().any(|probe| probe.yuv444 && !probe.still);
     let rate = fps.0 as f64 / fps.1 as f64;
     let end = parts.last().map_or(0.0, |part| part.end);
@@ -390,6 +397,12 @@ fn encode(
     };
     let graph = first.graph().ok_or("the timeline has no video")?;
     encoder.munch = setup.munch;
+    if encoder.depth < input_depth {
+        sink(Event::Warning(format!(
+            "{}-bit input will be encoded at {} bits with {}",
+            input_depth, encoder.depth, encoder.name
+        )));
+    }
     let fallback = if meta.yuv444 && !encoder.yuv444 {
         " in 4:2:0, it has no 4:4:4"
     } else {
@@ -428,6 +441,7 @@ fn encode(
 
     let luma = encoded.width as usize * encoded.height as usize;
     let frame_bytes = luma + 2 * (luma >> (encoded.shift() * 2));
+    let frame_bytes = frame_bytes * if encoded.depth > 8 { 2 } else { 1 };
     let room = (resources::bytes(resources::current()) / 16 / frame_bytes.max(1)).clamp(4, 8);
     let (tx, rx) = work::channel::<Encoded>(room);
     let abort = Arc::new(AtomicBool::new(false));

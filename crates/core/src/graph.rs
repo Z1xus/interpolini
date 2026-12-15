@@ -335,7 +335,7 @@ impl Graph {
         cancel.check()?;
         let svp = Svp::load(&config::app_dir())?;
         let shape = Shape {
-            deep: false,
+            depth: meta.depth,
             yuv444: meta.yuv444,
             width: meta.width,
             height: meta.height,
@@ -450,43 +450,88 @@ impl Graph {
         let (pre, target, interpolate, blended) = (*pre, *target, *interpolate, *blended);
         let skipped = interpolate && interpolation.engine == Engine::Svp && pre.is_none();
         let limit = dedup.enabled.then_some(dedup.threshold);
+        let masked = |input: &Arc<Clip>, open: &mut dyn FnMut(&Arc<Clip>) -> Result<Clip>| match (
+            mask, image,
+        ) {
+            (Some(mask), _) if mask.method == Masking::Peel => {
+                let options = |gpu| Options::new(&helper, "", None, None, None, gpu, fits);
+                let layer = svp.layer(input, &options(true), mask.peel);
+                let layer = layer.or_else(|_| svp.layer(input, &options(false), mask.peel))?;
+                let layer = Arc::new(layer);
+                let bare = Arc::new(svp.peel(input, &layer)?);
+                svp.unpeel(open(&bare)?, input, &layer)
+            }
+            (Some(mask), _) if mask.method == Masking::Still => {
+                svp.still(open(input)?, input, mask)
+            }
+            (Some(_), Some(image)) => svp.hold(open(input)?, input, image),
+            _ => open(input),
+        };
         let mut fused = Fused::None;
+        let mut smooth = |input: &Arc<Clip>,
+                          settings: &Interpolation,
+                          rate: &str,
+                          limit,
+                          half,
+                          last|
+         -> Result<Clip> {
+            let separate = meta.depth > 8 && mask.is_some_and(|m| m.method != Masking::Image);
+            let inline = mask.filter(|mask| !separate && (last || mask.method != Masking::Peel));
+            let mut open = |source: &Arc<Clip>| {
+                let options = |gpu| {
+                    Options::new(
+                        settings,
+                        rate,
+                        inline,
+                        image.filter(|_| inline.is_some()),
+                        limit,
+                        gpu,
+                        half,
+                    )
+                };
+                let combine = last && blended && !separate;
+                if combine
+                    && let Ok(clip) = svp.smooth_blend(source, &options(true), weights, blending)
+                {
+                    fused = Fused::Gpu;
+                    return Ok(clip);
+                }
+                if let Ok(clip) = svp.smooth(source, &options(true)) {
+                    return Ok(clip);
+                }
+                if last {
+                    sink(Event::Warning("no opencl gpu, rendering on the cpu".into()));
+                }
+                if combine
+                    && (meta.depth > 8 || blending.gamma == 1.0)
+                    && inline.is_none_or(|mask| mask.method == Masking::Image)
+                    && let Ok(clip) = svp.smooth_blend(source, &options(false), weights, blending)
+                {
+                    fused = Fused::Cpu;
+                    return Ok(clip);
+                }
+                svp.smooth(source, &options(false))
+            };
+            if separate && last {
+                masked(input, &mut open)
+            } else {
+                open(input)
+            }
+        };
         if dedup.enabled && dedup.threshold > 0.0 && !skipped {
             let rate = format!("num:{},den:{},abs:true", fps.0, fps.1);
-            let last = !interpolate && pre.is_none();
-            // the peel of a later rife pass covers the repeated frames
-            let mask = mask.filter(|mask| last || mask.method != Masking::Peel);
             let (settings, half) = match interpolation.engine {
                 Engine::Rife => (&helper, fits),
                 Engine::Svp => (interpolation, half),
             };
-            let options = |gpu| Options::new(settings, &rate, mask, image, limit, gpu, half);
-            let cpu_blend = blended
-                && last
-                && blending.gamma == 1.0
-                && mask.is_none_or(|mask| mask.method == Masking::Image);
-            let made = match blended && last {
-                true => svp.smooth_blend(&input, &options(true), weights, blending),
-                false => Err("no blend".into()),
-            };
-            if made.is_ok() {
-                fused = Fused::Gpu;
-            }
-            // the blend on the gpu takes fewer formats than the gpu itself
-            let made = made.or_else(|_| svp.smooth(&input, &options(true)));
-            let clip = match made {
-                Ok(clip) => clip,
-                Err(_) => match cpu_blend {
-                    true => match svp.smooth_blend(&input, &options(false), weights, blending) {
-                        Ok(clip) => {
-                            fused = Fused::Cpu;
-                            clip
-                        }
-                        Err(_) => svp.smooth(&input, &options(false))?,
-                    },
-                    false => svp.smooth(&input, &options(false))?,
-                },
-            };
+            let clip = smooth(
+                &input,
+                settings,
+                &rate,
+                limit,
+                half,
+                !interpolate && pre.is_none(),
+            )?;
             input = Arc::new(clip.keep(input));
         }
         if dedup.enabled {
@@ -494,7 +539,7 @@ impl Graph {
         }
 
         let pass = |input: &Arc<Clip>, fps, blend| -> Result<Clip> {
-            let open = |source: &Arc<Clip>| {
+            let mut open = |source: &Arc<Clip>| {
                 Rife::open(
                     &svp,
                     Arc::clone(source),
@@ -504,21 +549,7 @@ impl Graph {
                     cancel,
                 )
             };
-            match (mask, image) {
-                (Some(mask), _) if mask.method == Masking::Peel => {
-                    let options = |gpu| Options::new(&helper, "", None, None, None, gpu, fits);
-                    let layer = svp.layer(input, &options(true), mask.peel);
-                    let layer = layer.or_else(|_| svp.layer(input, &options(false), mask.peel))?;
-                    let layer = Arc::new(layer);
-                    let bare = Arc::new(svp.peel(input, &layer)?);
-                    svp.unpeel(open(&bare)?, input, &layer)
-                }
-                (Some(mask), _) if mask.method == Masking::Still => {
-                    svp.still(open(input)?, input, mask)
-                }
-                (Some(_), Some(image)) => svp.hold(open(input)?, input, image),
-                _ => open(input),
-            }
+            masked(input, &mut open)
         };
         if let Some(fps) = pre {
             cancel.check()?;
@@ -538,35 +569,7 @@ impl Graph {
             Engine::Svp => {
                 let rate = format!("num:{target},den:1,abs:true");
                 let limit = limit.filter(|_| skipped);
-                let options =
-                    |gpu| Options::new(interpolation, &rate, mask, image, limit, gpu, half);
-                let cpu_blend = blended
-                    && blending.gamma == 1.0
-                    && mask.is_none_or(|mask| mask.method == Masking::Image);
-                let made = match blended {
-                    true => svp.smooth_blend(&input, &options(true), weights, blending),
-                    false => Err("no blend".into()),
-                };
-                if made.is_ok() {
-                    fused = Fused::Gpu;
-                }
-                let made = made.or_else(|_| svp.smooth(&input, &options(true)));
-                let clip = match made {
-                    Ok(clip) => clip,
-                    Err(_) => {
-                        sink(Event::Warning("no opencl gpu, rendering on the cpu".into()));
-                        match cpu_blend {
-                            true => match svp.smooth_blend(&input, &options(false), weights, blending) {
-                                Ok(clip) => {
-                                    fused = Fused::Cpu;
-                                    clip
-                                }
-                                Err(_) => svp.smooth(&input, &options(false))?,
-                            },
-                            false => svp.smooth(&input, &options(false))?,
-                        }
-                    }
-                };
+                let clip = smooth(&input, interpolation, &rate, limit, half, true)?;
                 let half = if half { ", half-size analysis" } else { "" };
                 sink(Event::Info(format!("svp to {target} fps{half}")));
                 Some(clip)

@@ -206,6 +206,7 @@ impl Segments {
         let cores = budget::threads(class);
         let luma = width as usize * height as usize;
         let picture = luma + 2 * (luma >> (meta.shift() * 2));
+        let picture = picture * if meta.depth > 8 { 2 } else { 1 };
         let history = probe.history();
         // a quarter of the memory: half for the pictures of the lanes, half for the frames that wait
         let budget = budget::bytes(class);

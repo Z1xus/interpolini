@@ -135,7 +135,11 @@ impl BakedLut {
 
     #[inline(always)]
     fn sample_uv(&self, y: u8, du: f32, dv: f32, base_uv: usize) -> [f32; 4] {
-        let (iy, dy) = self.coord[usize::from(y)];
+        self.sample_at(self.coord[usize::from(y)], du, dv, base_uv)
+    }
+
+    #[inline(always)]
+    fn sample_at(&self, (iy, dy): (usize, f32), du: f32, dv: f32, base_uv: usize) -> [f32; 4] {
         let su = self.size;
         let sv = su * su;
         let base = base_uv + iy;
@@ -342,6 +346,8 @@ fn turn_chroma_row(u_in: &[u8], v_in: &[u8], u_out: &mut [u8], v_out: &mut [u8],
 pub struct Grade {
     luma: [u8; 256],
     luma_identity: bool,
+    adjust: (f32, f32),
+    scale: f32,
     turn: (i32, i32),
     baked: Option<BakedLut>,
 }
@@ -356,7 +362,9 @@ impl Grade {
         if !color.enabled {
             return Ok(None);
         }
-        let (kr, kb) = if meta.bt601() {
+        let (kr, kb) = if meta.bt2020() {
+            (0.2627, 0.0593)
+        } else if meta.bt601() {
             (0.299, 0.114)
         } else {
             (0.2126, 0.0722)
@@ -390,6 +398,12 @@ impl Grade {
         Ok(Some(Self {
             luma,
             luma_identity,
+            adjust: (color.brightness, color.contrast),
+            scale: if meta.full() {
+                ((1_u32 << meta.depth) - 1) as f32 / 255.0
+            } else {
+                (1_u32 << (meta.depth - 8)) as f32
+            },
             turn: ((cos * scale).round() as i32, (sin * scale).round() as i32),
             baked,
         }))
@@ -398,7 +412,10 @@ impl Grade {
     pub fn apply(&self, source: &frame::Video) -> frame::Video {
         let (width, height) = (source.width() as usize, source.height() as usize);
         let yuv444 = decode::yuv444(source.format());
-        let format = if yuv444 {
+        let depth = decode::depth(source.format());
+        let format = if depth > 8 {
+            source.format()
+        } else if yuv444 {
             Pixel::YUV444P
         } else {
             Pixel::YUV420P
@@ -419,6 +436,74 @@ impl Grade {
         let mut piece = budget::piece(if yuv444 { height } else { height / 2 });
         if self.baked.is_none() {
             piece = piece.max(256_000_usize.div_ceil(width));
+        }
+        if depth > 8 {
+            let from = from.map(|(data, stride)| (decode::words(data), stride / 2));
+            let [yp, up, vp] = strides.map(|pitch| pitch / 2);
+            let block = if yuv444 { 1 } else { 2 };
+            let peak = ((1_u32 << depth) - 1) as f32;
+            let sample = |value: f32| (value + 0.5).clamp(0.0, peak) as u16;
+            let (brightness, contrast) = self.adjust;
+            let mid = 126.0 * self.scale;
+            let center = (1_u32 << (depth - 1)) as f32;
+            let (cos, sin) = (
+                self.turn.0 as f32 / FIXED as f32,
+                self.turn.1 as f32 / FIXED as f32,
+            );
+            budget::install(|| {
+                decode::words_mut(y)
+                    .par_chunks_mut(yp * block)
+                    .zip(decode::words_mut(u).par_chunks_mut(up))
+                    .zip(decode::words_mut(v).par_chunks_mut(vp))
+                    .enumerate()
+                    .with_min_len(piece)
+                    .for_each(|(row, ((y, u), v))| {
+                        let source = &from[0].0[row * block * from[0].1..];
+                        let cb = &from[1].0[row * from[1].1..][..width / block];
+                        let cr = &from[2].0[row * from[2].1..][..width / block];
+                        let Some(lut) = &self.baked else {
+                            for line in 0..block {
+                                let src = &source[line * from[0].1..][..width];
+                                for (dst, &value) in y[line * yp..][..width].iter_mut().zip(src) {
+                                    *dst = sample(
+                                        ((f32::from(value) - mid) * contrast + mid) * brightness,
+                                    );
+                                }
+                            }
+                            for x in 0..cb.len() {
+                                let (a, b) = (f32::from(cb[x]) - center, f32::from(cr[x]) - center);
+                                u[x] = sample(a * cos - b * sin + center);
+                                v[x] = sample(a * sin + b * cos + center);
+                            }
+                            return;
+                        };
+                        let ratio = (lut.size - 1) as f32 / (255.0 * self.scale);
+                        let coord = |value: u16| {
+                            let pos = (f32::from(value) * ratio).min((lut.size - 1) as f32);
+                            let index = (pos as usize).min(lut.size - 2);
+                            (index, pos - index as f32)
+                        };
+                        let chroma = self.scale / (block * block) as f32;
+                        for x in 0..cb.len() {
+                            let (iu, du) = coord(cb[x]);
+                            let (iv, dv) = coord(cr[x]);
+                            let base = (iv * lut.size + iu) * lut.size;
+                            let (mut a, mut b) = (0.0, 0.0);
+                            for line in 0..block {
+                                for col in x * block..(x + 1) * block {
+                                    let value = source[line * from[0].1 + col];
+                                    let [l, c, d, _] = lut.sample_at(coord(value), du, dv, base);
+                                    y[line * yp + col] = sample(l * self.scale);
+                                    a += c;
+                                    b += d;
+                                }
+                            }
+                            u[x] = sample(a * chroma);
+                            v[x] = sample(b * chroma);
+                        }
+                    })
+            });
+            return output;
         }
         if yuv444 {
             budget::install(|| {

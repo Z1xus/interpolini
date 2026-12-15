@@ -1571,6 +1571,8 @@ pub struct Blend {
     exact: Vec<f32>,
     curve: Option<[f32; 256]>,
     inverse: Vec<u8>,
+    gamma: f32,
+    deep_curve: std::sync::OnceLock<(Vec<f32>, Vec<f32>)>,
     step: (i64, i64),
     last: i64,
     held: Mutex<Vec<(i64, frame::Video)>>,
@@ -1612,6 +1614,8 @@ impl Blend {
             exact: weights.iter().map(|weight| (weight / sum) as f32).collect(),
             curve: (gamma != 1.0).then(|| std::array::from_fn(curve)),
             inverse,
+            gamma,
+            deep_curve: std::sync::OnceLock::new(),
             step,
             last: i64::from(frames - 1),
             held: Mutex::new(Vec::new()),
@@ -1671,15 +1675,17 @@ impl Blend {
             })
             .collect::<Result<_>>()?;
 
-        let yuv444 = held
-            .first()
-            .is_some_and(|(_, picture)| decode::yuv444(picture.format()));
-        let format = if yuv444 {
+        let first = held.first().ok_or("no frames to blend")?.1.format();
+        let yuv444 = decode::yuv444(first);
+        let depth = decode::depth(first);
+        let format = if depth > 8 {
+            first
+        } else if yuv444 {
             Pixel::YUV444P
         } else {
             Pixel::YUV420P
         };
-        let output = {
+        let mut output = {
             let mut pool = self
                 .pool
                 .lock()
@@ -1695,6 +1701,129 @@ impl Blend {
                 None => frame::Video::new(format, width, height),
             }
         };
+        if depth > 8 {
+            self.blend_words(&held, &mut output, depth);
+        } else {
+            self.blend_bytes(&held, &output, width, height, yuv444);
+        }
+        {
+            let mut pool = self
+                .pool
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if pool.len() >= 4 {
+                pool.pop_front();
+            }
+            pool.push_back(share(&output));
+        }
+        Ok(output)
+    }
+
+    fn blend_words(&self, held: &[(i64, frame::Video)], output: &mut frame::Video, depth: u8) {
+        let peak = ((1_u32 << depth) - 1) as f32;
+        let shift = usize::from(!decode::yuv444(output.format()));
+        let table = self.curve.as_ref().map(|_| {
+            self.deep_curve.get_or_init(|| {
+                let forward = (0..=peak as usize)
+                    .map(|i| (i as f32 / peak).powf(self.gamma))
+                    .collect();
+                let inverse = (0..=(1.0_f32.to_bits() >> 16) + 1)
+                    .map(|high| peak * f32::from_bits(high << 16).powf(1.0 / self.gamma))
+                    .collect();
+                (forward, inverse)
+            })
+        });
+        for plane in 0..3 {
+            let sub = if plane == 0 { 0 } else { shift };
+            let (w, h) = (
+                output.width() as usize >> sub,
+                output.height() as usize >> sub,
+            );
+            let pitch = output.stride(plane) / 2;
+            let lines: Vec<_> = held
+                .iter()
+                .zip(&self.exact)
+                .map(|((_, picture), &weight)| {
+                    (
+                        decode::words(picture.data(plane)),
+                        picture.stride(plane) / 2,
+                        weight,
+                    )
+                })
+                .collect();
+            let lut = table.filter(|_| plane == 0);
+            let dst = decode::words_mut(output.data_mut(plane));
+            budget::install(|| {
+                let rows = dst
+                    .par_chunks_mut(pitch)
+                    .take(h)
+                    .enumerate()
+                    .with_min_len(budget::piece(h));
+                if lut.is_none()
+                    && self.equal
+                    && let &[(a, sa, _), (b, sb, _), (c, sc, _)] = lines.as_slice()
+                {
+                    rows.for_each(|(y, row)| {
+                        let a = &a[y * sa..][..w];
+                        let b = &b[y * sb..][..w];
+                        let c = &c[y * sc..][..w];
+                        for (x, v) in row[..w].iter_mut().enumerate() {
+                            *v = ((u32::from(a[x]) + u32::from(b[x]) + u32::from(c[x]) + 1) / 3)
+                                as u16;
+                        }
+                    });
+                    return;
+                }
+                rows.for_each_init(
+                    || vec![0.0f32; w],
+                    |sum, (y, row)| {
+                        sum.fill(0.0);
+                        for &(data, stride, weight) in &lines {
+                            let src = &data[y * stride..][..w];
+                            if let Some((lut, _)) = lut {
+                                for (dst, &v) in sum.iter_mut().zip(src) {
+                                    *dst += weight * lut[usize::from(v).min(lut.len() - 1)];
+                                }
+                            } else if self.equal {
+                                for (dst, &v) in sum.iter_mut().zip(src) {
+                                    *dst += f32::from(v);
+                                }
+                            } else {
+                                for (dst, &v) in sum.iter_mut().zip(src) {
+                                    *dst += weight * f32::from(v);
+                                }
+                            }
+                        }
+                        let scale = if self.equal {
+                            1.0 / lines.len() as f32
+                        } else {
+                            1.0
+                        };
+                        for (dst, &v) in row[..w].iter_mut().zip(sum.iter()) {
+                            let value = if let Some((_, inverse)) = lut {
+                                let bits = v.clamp(0.0, 1.0).to_bits();
+                                let i = (bits >> 16) as usize;
+                                let t = f32::from(bits as u16) / 65536.0;
+                                inverse[i] + t * (inverse[i + 1] - inverse[i])
+                            } else {
+                                v * scale
+                            };
+                            *dst = (value + 0.5).clamp(0.0, peak) as u16;
+                        }
+                    },
+                );
+            });
+        }
+    }
+
+    fn blend_bytes(
+        &self,
+        held: &[(i64, frame::Video)],
+        output: &frame::Video,
+        width: u32,
+        height: u32,
+        yuv444: bool,
+    ) {
         #[cfg(target_arch = "x86_64")]
         let simd = std::arch::is_x86_feature_detected!("avx2")
             && self.weights.len() >= 2
@@ -1866,16 +1995,5 @@ impl Blend {
                 blend_y(&mut y_out[(h - 1) * y_stride..][..w], h - 1);
             }
         }
-        {
-            let mut pool = self
-                .pool
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if pool.len() >= 4 {
-                pool.pop_front();
-            }
-            pool.push_back(share(&output));
-        }
-        Ok(output)
     }
 }

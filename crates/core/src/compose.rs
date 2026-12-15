@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use crate::budget;
 use crate::cache::{Cache, Reader};
 use crate::config::Config;
-use crate::decode::{Decoder, Meta};
+use crate::decode::{self, Decoder, Meta};
 use crate::graph::{Graph, Image, Info, image_into, image_size};
 use crate::mask::Gray;
 use crate::munch::{Munch, Muncher};
@@ -426,7 +426,7 @@ fn image_file(path: &Path) -> Result<frame::Video> {
     let descriptor = unsafe { ffi::av_pix_fmt_desc_get(source.format().into()).as_ref() };
     let clear =
         descriptor.is_some_and(|format| format.flags & ffi::AV_PIX_FMT_FLAG_ALPHA as u64 != 0);
-    let format = layout(meta.yuv444, clear);
+    let format = layout(&meta, clear);
     let mut picture = frame::Video::new(format, meta.width, meta.height);
     Meta {
         space: color::Space::BT709,
@@ -438,31 +438,51 @@ fn image_file(path: &Path) -> Result<frame::Video> {
     Ok(picture)
 }
 
-fn layout(yuv444: bool, clear: bool) -> Pixel {
-    match (yuv444, clear) {
-        (false, false) => Pixel::YUV420P,
-        (false, true) => Pixel::YUVA420P,
-        (true, false) => Pixel::YUV444P,
-        (true, true) => Pixel::YUVA444P,
+fn layout(meta: &Meta, alpha: bool) -> Pixel {
+    if !alpha {
+        return meta.pixel();
+    }
+    match (meta.yuv444, meta.depth) {
+        (false, 10) => Pixel::YUVA420P10LE,
+        (true, 10) => Pixel::YUVA444P10LE,
+        (false, 16) => Pixel::YUVA420P16LE,
+        (true, 16) => Pixel::YUVA444P16LE,
+        (false, _) => Pixel::YUVA420P,
+        (true, _) => Pixel::YUVA444P,
     }
 }
 
 fn clear(format: Pixel) -> bool {
-    matches!(format, Pixel::YUVA420P | Pixel::YUVA444P)
+    matches!(
+        format,
+        Pixel::YUVA420P
+            | Pixel::YUVA444P
+            | Pixel::YUVA420P10LE
+            | Pixel::YUVA444P10LE
+            | Pixel::YUVA420P16LE
+            | Pixel::YUVA444P16LE
+    )
 }
 
-// the step from a luma size to a color plane size
 fn shift(format: Pixel) -> u32 {
-    u32::from(!matches!(
-        format,
-        Pixel::YUV444P | Pixel::YUVJ444P | Pixel::YUVA444P
-    ))
+    u32::from(
+        !(decode::yuv444(format)
+            || matches!(
+                format,
+                Pixel::YUVA444P | Pixel::YUVA444P10LE | Pixel::YUVA444P16LE
+            )),
+    )
 }
 
 // a frame header for a part of a picture: left, top, right, bottom
 fn window(picture: &frame::Video, part: [u32; 4]) -> frame::Video {
     let mut view = frame::Video::empty();
     let chroma = shift(picture.format());
+    let bytes = if decode::depth(picture.format()) > 8 {
+        2
+    } else {
+        1
+    };
     unsafe {
         let (from, to) = (&*picture.as_ptr(), &mut *view.as_mut_ptr());
         (to.format, to.colorspace, to.color_range) =
@@ -471,7 +491,8 @@ fn window(picture: &frame::Video, part: [u32; 4]) -> frame::Video {
         for plane in (0..4).filter(|plane| !from.data[*plane].is_null()) {
             let shift = if plane == 1 || plane == 2 { chroma } else { 0 };
             let stride = from.linesize[plane];
-            let start = (part[1] >> shift) as isize * stride as isize + (part[0] >> shift) as isize;
+            let start =
+                (part[1] >> shift) as isize * stride as isize + (part[0] >> shift) as isize * bytes;
             to.linesize[plane] = stride;
             to.data[plane] = from.data[plane].offset(start);
         }
@@ -733,7 +754,63 @@ fn paste_row(
     }
 }
 
+fn paste_deep(
+    canvas: &mut frame::Video,
+    picture: &frame::Video,
+    left: u32,
+    top: u32,
+    opacity: f32,
+    depth: u8,
+) {
+    let peak = (1_u32 << depth) - 1;
+    let level = (opacity.clamp(0.0, 1.0) * peak as f32).round() as u32;
+    let alpha =
+        clear(picture.format()).then(|| (decode::words(picture.data(3)), picture.stride(3) / 2));
+    for plane in 0..3 {
+        let sub = if plane == 0 {
+            0
+        } else {
+            shift(picture.format())
+        };
+        let width = (picture.width() >> sub) as usize;
+        let height = (picture.height() >> sub) as usize;
+        let start = (left >> sub) as usize;
+        let stride = canvas.stride(plane) / 2;
+        let src_stride = picture.stride(plane) / 2;
+        let from = decode::words(picture.data(plane));
+        let out = decode::words_mut(canvas.data_mut(plane));
+        let out = &mut out[(top >> sub) as usize * stride..][..height * stride];
+        budget::install(|| {
+            out.par_chunks_mut(stride)
+                .enumerate()
+                .with_min_len(budget::piece(height))
+                .for_each(|(y, line)| {
+                    let src = &from[y * src_stride..][..width];
+                    let dst = &mut line[start..][..width];
+                    if alpha.is_none() && level == peak {
+                        dst.copy_from_slice(src);
+                        return;
+                    }
+                    for (x, (dst, &src)) in dst.iter_mut().zip(src).enumerate() {
+                        let weight = alpha.map_or(level, |(a, pitch)| {
+                            let cover = u32::from(a[(y << sub) * pitch + (x << sub)]).min(peak);
+                            (cover * level + peak / 2) / peak
+                        });
+                        *dst = ((u32::from(src) * weight
+                            + u32::from(*dst) * (peak - weight)
+                            + peak / 2)
+                            / peak) as u16;
+                    }
+                });
+        });
+    }
+}
+
 fn paste(canvas: &mut frame::Video, picture: &frame::Video, left: u32, top: u32, opacity: f32) {
+    let depth = decode::depth(canvas.format());
+    if depth > 8 {
+        return paste_deep(canvas, picture, left, top, opacity, depth);
+    }
     let clear = clear(picture.format());
     let level = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
     let chroma = shift(picture.format()) as usize;
@@ -938,9 +1015,14 @@ impl Canvas {
     pub(crate) fn black(&self, size: (u32, u32)) -> frame::Video {
         let mut picture = frame::Video::new(self.meta.pixel(), size.0, size.1);
         let [y, u, v] = self.meta.yuv(self.background);
-        picture.data_mut(0).fill(y);
-        picture.data_mut(1).fill(u);
-        picture.data_mut(2).fill(v);
+        for (plane, code) in [y, u, v].into_iter().enumerate() {
+            if self.meta.depth > 8 {
+                decode::words_mut(picture.data_mut(plane))
+                    .fill(u16::from(code) << (self.meta.depth - 8));
+            } else {
+                picture.data_mut(plane).fill(code);
+            }
+        }
         self.meta.tag(&mut picture);
         picture
     }
@@ -967,7 +1049,7 @@ impl Canvas {
             picture.format() == self.meta.pixel() && same && tagged(picture)
         };
         // the planes of the canvas, with the transparency of the picture
-        let fitted = |picture: &frame::Video| layout(self.meta.yuv444, clear(picture.format()));
+        let fitted = |picture: &frame::Video| layout(&self.meta, clear(picture.format()));
         // a clip that is the canvas goes through as it is
         let whole = |layer: &(Picture, Place, f32)| {
             layer.1 == Place::default() && layer.2 >= 1.0 && like(&layer.0.0)
@@ -1025,7 +1107,7 @@ impl Canvas {
                 && top == 0
                 && right == size.0
                 && bottom == size.1
-                && (opacity.clamp(0.0, 1.0) * 255.0).round() as u32 == 255
+                && *opacity >= 1.0
                 && !clear(picture.format());
             if covers {
                 if whole && same && tagged(picture) {

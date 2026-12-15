@@ -51,6 +51,7 @@ impl Muncher {
             },
             range: color::Range::MPEG,
             yuv444: false,
+            depth: 8,
             ..*meta
         };
         let jpeg = encoder::find(codec::Id::MJPEG).ok_or("there is no mjpeg encoder")?;
