@@ -81,6 +81,25 @@ fn presets(name: &str) -> Option<(&'static str, [&'static str; 4])> {
     }
 }
 
+fn nvenc_fast(
+    name: &str,
+    output: &Output,
+    effort: Effort,
+) -> &'static [(&'static str, &'static str)] {
+    if effort != Effort::Fast
+        || output.target != config::Target::Quality
+        || pairs(&output.options).any(|(key, _)| !matches!(key, "c:v" | "gpu"))
+    {
+        return &[];
+    }
+    match name {
+        "h264_nvenc" => &[("preset", "p3"), ("bf", "3")],
+        "hevc_nvenc" => &[("preset", "p3"), ("bf", "3"), ("b_ref_mode", "middle")],
+        "av1_nvenc" => &[("preset", "p2")],
+        _ => &[],
+    }
+}
+
 // the hardware encoders that open on this system, found once, none when the probe could not run
 static OPENS: OnceLock<Option<Vec<&'static str>>> = OnceLock::new();
 pub(crate) static CRASHED: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -261,7 +280,9 @@ pub fn effort(output: &Output, effort: Effort) -> String {
     let Some((key, values)) = presets(name) else {
         return format!("{short} has no effort levels");
     };
-    let value = values[effort as usize];
+    let value = nvenc_fast(name, output, effort)
+        .first()
+        .map_or(values[effort as usize], |&(_, value)| value);
     match value.parse::<u32>() {
         Ok(_) if key == "preset" => format!("{short} preset {value}"),
         Ok(_) => format!("{short} level {value}"),
@@ -603,7 +624,7 @@ pub(crate) fn context(
         Some("vaapi") => Device::active(Gpu::AV_HWDEVICE_TYPE_VAAPI),
         _ => None,
     };
-    let open = |shared: Option<&Device>| {
+    let open = |shared: Option<&Device>, tuning: &[(&str, &str)]| {
         let mut video = codec::Context::new_with_codec(codec)
             .encoder()
             .video()
@@ -650,15 +671,30 @@ pub(crate) fn context(
             // one second of the rate, with more the file can go over its size
             unsafe { (*video.as_mut_ptr()).rc_buffer_size = rate.min(i32::MAX as usize) as i32 };
         }
-        let opened = video.open_with(options(name, config, rate.is_some(), packed));
+        let mut settings = options(name, config, rate.is_some(), packed);
+        for &(key, value) in tuning {
+            settings.set(key, value);
+        }
+        let opened = video.open_with(settings);
         Some(opened.map_err(|error| format!("{name}: {error}")))
     };
-    if let Some(device) = shared
-        && let Some(Ok(video)) = open(Some(&device))
+    let tuning = nvenc_fast(name, config, config.effort);
+    let try_open = |device| {
+        if rate.is_none()
+            && !packed
+            && !tuning.is_empty()
+            && let Some(Ok(video)) = open(device, tuning)
+        {
+            return Some(Ok(video));
+        }
+        open(device, &[])
+    };
+    if let Some(device) = &shared
+        && let Some(Ok(video)) = try_open(Some(device))
     {
         return Some(Ok(video));
     }
-    open(None)
+    try_open(None)
 }
 
 pub enum Plan<'a> {
