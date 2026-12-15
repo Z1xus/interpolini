@@ -7,6 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ctrlc = { version = "3.5.2", features = ["termination"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
 interpolini-core = { path = "../core" }
-rfd = "0.17.2"
+rfd = "0.18.0"

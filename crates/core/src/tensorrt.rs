@@ -38,35 +38,60 @@ impl Support {
     }
 }
 
-pub fn plugin() -> bool {
-    let name = format!("{DLL_PREFIX}interpolini_rife_trt{DLL_SUFFIX}");
-    config::app_dir().join(name).exists()
+fn plugin_path() -> std::path::PathBuf {
+    config::app_dir().join(format!("{DLL_PREFIX}interpolini_rife_trt{DLL_SUFFIX}"))
 }
 
-#[cfg(windows)]
-const LIBRARIES: [&str; 3] = [
-    "cudart64_12.dll",
-    "nvinfer_10.dll",
-    "nvinfer_builder_resource_10.dll",
-];
-#[cfg(not(windows))]
-const LIBRARIES: [&str; 3] = [
-    "libcudart.so.12",
-    "libnvinfer.so.10",
-    "libnvinfer_builder_resource.so.10",
-];
+pub fn plugin() -> bool {
+    plugin_path().is_file()
+}
+
+pub fn tensorrt_major() -> i32 {
+    static MAJOR: OnceLock<i32> = OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let Ok(library) = (unsafe { Library::new(plugin_path()) }) else {
+            return 0;
+        };
+        unsafe {
+            library
+                .get::<unsafe extern "C" fn() -> i32>(b"rife_tensorrt_major\0")
+                .map_or(10, |major| major())
+        }
+    })
+}
 
 pub fn libraries() -> bool {
-    let Ok(files) = std::fs::read_dir(config::app_dir().join("tensorrt")) else {
-        return false;
+    let dir = config::app_dir().join("tensorrt");
+    let major = tensorrt_major();
+    #[cfg(windows)]
+    let files = match major {
+        11 => [
+            "cudart64_12.dll",
+            "nvinfer_11.dll",
+            "nvinfer_builder_resource_ptx_11.dll",
+        ],
+        10 => [
+            "cudart64_12.dll",
+            "nvinfer_10.dll",
+            "nvinfer_builder_resource_10.dll",
+        ],
+        _ => return false,
     };
-    let names: Vec<_> = files
-        .flatten()
-        .map(|file| file.file_name().to_string_lossy().into_owned())
-        .collect();
-    LIBRARIES
-        .iter()
-        .all(|prefix| names.iter().any(|name| name.starts_with(prefix)))
+    #[cfg(not(windows))]
+    let files = match major {
+        11 => [
+            "libcudart.so.12",
+            "libnvinfer.so.11",
+            "libnvinfer_builder_resource_ptx.so.11.5.0",
+        ],
+        10 => [
+            "libcudart.so.12",
+            "libnvinfer.so.10",
+            "libnvinfer_builder_resource.so.10.9.0",
+        ],
+        _ => return false,
+    };
+    files.iter().all(|file| dir.join(file).is_file())
 }
 
 fn probe() -> Option<i32> {

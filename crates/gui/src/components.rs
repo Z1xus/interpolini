@@ -52,47 +52,78 @@ const MODELS: [(&str, &str, &str); 6] = [
 // yes we download python wheels to get cpp libraries. say thanks to nvidia
 type Wheel = (&'static str, &'static str, &'static [&'static str]);
 #[cfg(target_os = "linux")]
-const WHEELS: &[Wheel] = &[
-    (
-        "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-10.9.0.34-py2.py3-none-manylinux_2_28_x86_64.whl",
-        "4a82f0bda2874596f202f6edc8dae99b86a3c4ec2fa142a9c847c4d3a57864a0",
-        &[
-            "tensorrt_libs/libnvinfer.so.10",
-            "tensorrt_libs/libnvinfer_builder_resource.so.10.9.0",
-            "tensorrt_cu12_libs-10.9.0.34.dist-info/LICENSE.txt",
-        ],
-    ),
-    (
-        "https://pypi.nvidia.com/nvidia-cuda-runtime-cu12/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-        "adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90",
-        &[
-            "nvidia/cuda_runtime/lib/libcudart.so.12",
-            "nvidia_cuda_runtime_cu12-12.8.90.dist-info/License.txt",
-        ],
-    ),
-];
+const TRT10: Wheel = (
+    "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-10.9.0.34-py2.py3-none-manylinux_2_28_x86_64.whl",
+    "4a82f0bda2874596f202f6edc8dae99b86a3c4ec2fa142a9c847c4d3a57864a0",
+    &[
+        "tensorrt_libs/libnvinfer.so.10",
+        "tensorrt_libs/libnvinfer_builder_resource.so.10.9.0",
+        "tensorrt_cu12_libs-10.9.0.34.dist-info/LICENSE.txt",
+    ],
+);
+#[cfg(target_os = "linux")]
+const TRT11: Wheel = (
+    "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-11.5.0.63-py3-none-manylinux_2_28_x86_64.whl",
+    "58eff23337662b3e9a7d7c38fd000d6b1eafc35eef42f5ae4086b25e9f9195c5",
+    &[
+        "tensorrt_cu12_libs-11.5.0.63.dist-info/licenses/LICENSE.txt",
+        "tensorrt_libs/libnvinfer.so.11",
+        "tensorrt_libs/libnvinfer_builder_resource_ptx.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm100.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm120.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm75.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm80.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm86.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm89.so.11.5.0",
+        "tensorrt_libs/libnvinfer_builder_resource_sm90.so.11.5.0",
+    ],
+);
+#[cfg(target_os = "linux")]
+const CUDA: Wheel = (
+    "https://files.pythonhosted.org/packages/bc/46/a92db19b8309581092a3add7e6fceb4c301a3fd233969856a8cbf042cd3c/nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "25bba2dfb01d48a9b59ca474a1ac43c6ebf7011f1b0b8cc44f54eb6ac48a96c3",
+    &[
+        "nvidia/cuda_runtime/lib/libcudart.so.12",
+        "nvidia_cuda_runtime_cu12-12.9.79.dist-info/licenses/License.txt",
+    ],
+);
 #[cfg(windows)]
-const WHEELS: &[Wheel] = &[
-    (
-        "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-10.9.0.34-py2.py3-none-win_amd64.whl",
-        "e43d38cc380d615bf8afab637c265f01a9452dc23deb9b9dd47b7662edf24531",
-        &[
-            "tensorrt_libs/nvinfer_10.dll",
-            "tensorrt_libs/nvinfer_builder_resource_10.dll",
-            "tensorrt_cu12_libs-10.9.0.34.dist-info/LICENSE.txt",
-        ],
-    ),
-    (
-        "https://pypi.nvidia.com/nvidia-cuda-runtime-cu12/nvidia_cuda_runtime_cu12-12.8.90-py3-none-win_amd64.whl",
-        "c0c6027f01505bfed6c3b21ec546f69c687689aad5f1a377554bc6ca4aa993a8",
-        &[
-            "nvidia/cuda_runtime/bin/cudart64_12.dll",
-            "nvidia_cuda_runtime_cu12-12.8.90.dist-info/License.txt",
-        ],
-    ),
-];
-#[cfg(not(any(target_os = "linux", windows)))]
-const WHEELS: &[Wheel] = &[];
+const TRT10: Wheel = (
+    "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-10.9.0.34-py2.py3-none-win_amd64.whl",
+    "e43d38cc380d615bf8afab637c265f01a9452dc23deb9b9dd47b7662edf24531",
+    &[
+        "tensorrt_libs/nvinfer_10.dll",
+        "tensorrt_libs/nvinfer_builder_resource_10.dll",
+        "tensorrt_cu12_libs-10.9.0.34.dist-info/LICENSE.txt",
+    ],
+);
+#[cfg(windows)]
+const TRT11: Wheel = (
+    "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-11.5.0.63-py3-none-win_amd64.whl",
+    "818221d31ac271fce6815cab5bc2dbaa68bb63e77311f4cc2e5048c2ac30542f",
+    &[
+        "tensorrt_cu12_libs-11.5.0.63.dist-info/LICENSE.txt",
+        "tensorrt_libs/nvinfer_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_ptx_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm100_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm120_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm75_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm80_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm86_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm89_11.dll",
+        "tensorrt_libs/nvinfer_builder_resource_sm90_11.dll",
+    ],
+);
+#[cfg(windows)]
+const CUDA: Wheel = (
+    "https://files.pythonhosted.org/packages/59/df/e7c3a360be4f7b93cee39271b792669baeb3846c58a4df6dfcf187a7ffab/nvidia_cuda_runtime_cu12-12.9.79-py3-none-win_amd64.whl",
+    "8e018af8fa02363876860388bd10ccb89eb9ab8fb0aa749aaf58430a9f7c4891",
+    &[
+        "nvidia/cuda_runtime/bin/cudart64_12.dll",
+        "nvidia_cuda_runtime_cu12-12.9.79.dist-info/licenses/License.txt",
+    ],
+);
+
 pub type Outcome = Result<(), String>;
 // how much of a download is done, from 0 to 1, and a line about it
 pub type Report<'a> = &'a dyn Fn(f32, String);
@@ -198,14 +229,26 @@ fn install_model(name: &str, report: Report, stop: &Cancel) -> Outcome {
 }
 
 fn unpack_tensorrt(folder: &Path, report: Report, stop: &Cancel) -> Outcome {
-    for (url, sha, files) in WHEELS {
+    #[cfg(any(target_os = "linux", windows))]
+    let wheels = match interpolini_core::tensorrt_major() {
+        10 => &[TRT10, CUDA][..],
+        11 => &[TRT11, CUDA][..],
+        _ => return Err("Unsupported TensorRT plugin".into()),
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let wheels: &[Wheel] = &[];
+    for (url, sha, files) in wheels {
         let wheel = folder.join("wheel.zip");
         download(url, sha, &wheel, report, stop)?;
         report(1.0, "Unpacking…".into());
         let mut archive = zip::ZipArchive::new(File::open(&wheel).map_err(text)?).map_err(text)?;
         for file in *files {
             let mut entry = archive.by_name(file).map_err(text)?;
-            let name = Path::new(file).file_name().unwrap_or_default();
+            let name = match file.rsplit('/').next().unwrap_or_default() {
+                "LICENSE.txt" => "TensorRT-LICENSE.txt",
+                "License.txt" => "CUDA-LICENSE.txt",
+                name => name,
+            };
             let mut target = File::create(folder.join(name)).map_err(text)?;
             std::io::copy(&mut entry, &mut target).map_err(text)?;
         }

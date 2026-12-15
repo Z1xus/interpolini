@@ -61,5 +61,5 @@ pub use graph::{Graph, Image, Info, Plan, lossless, thumbs};
 pub use munch::{Munch, crush};
 pub use queue::{Job, run, sequence, sounds};
 pub use rife::shutdown;
-pub use tensorrt::{Support, libraries, plugin, support};
+pub use tensorrt::{Support, libraries, plugin, support, tensorrt_major};
 pub use timeline::{Fade, Part, Placed, parts};
