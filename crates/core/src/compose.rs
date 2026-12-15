@@ -1046,7 +1046,14 @@ impl Canvas {
         };
         let like = |picture: &frame::Video| {
             let same = (picture.width(), picture.height()) == full;
-            picture.format() == self.meta.pixel() && same && tagged(picture)
+            let format = picture.format();
+            let proxy = preview
+                && self.meta.depth == 16
+                && matches!(
+                    (self.meta.yuv444, format),
+                    (true, Pixel::YUV444P10LE) | (false, Pixel::YUV420P10LE)
+                );
+            (format == self.meta.pixel() || proxy) && same && tagged(picture)
         };
         // the planes of the canvas, with the transparency of the picture
         let fitted = |picture: &frame::Video| layout(&self.meta, clear(picture.format()));

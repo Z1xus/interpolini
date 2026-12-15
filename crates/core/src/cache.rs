@@ -44,6 +44,13 @@ pub(crate) struct Form {
 }
 
 impl Form {
+    fn preview(&self) -> Meta {
+        Meta {
+            depth: self.meta.depth.min(10),
+            ..self.meta
+        }
+    }
+
     fn fps(&self) -> f64 {
         self.info.fps.0 as f64 / self.info.fps.1 as f64 / f64::from(self.every)
     }
@@ -356,7 +363,7 @@ impl Reader {
         self.at = at;
         let Meta { width, height, .. } = self.form.meta;
         if (picture.format(), picture.width(), picture.height())
-            != (self.form.meta.pixel(), width, height)
+            != (self.form.preview().pixel(), width, height)
         {
             return None;
         }
@@ -467,12 +474,10 @@ impl Drop for Cache {
     }
 }
 
-fn opened(
-    meta: &Meta,
-    base: Rational,
-    format: Pixel,
-    hardware: bool,
-) -> Option<encoder::video::Encoder> {
+type Encoder = (encoder::video::Encoder, Option<encode::Convert>);
+
+fn opened(form: &Form, base: Rational, hardware: bool) -> Option<Encoder> {
+    let meta = form.preview();
     encode::find_encoders();
     let opens = encode::opens().unwrap_or_default();
     // the vulkan encoders crash when the gpu has no free memory, qsv and vaapi take no picture from memory
@@ -482,14 +487,19 @@ fn opened(
                 .iter()
                 .any(|end| name.ends_with(end))
     };
-    let hardware = ["h264_", "hevc_"].into_iter().flat_map(|codec| {
+    let codecs = if meta.depth > 8 {
+        ["hevc_", "h264_"]
+    } else {
+        ["h264_", "hevc_"]
+    };
+    let hardware = codecs.into_iter().flat_map(|codec| {
         let names = opens.iter().copied().filter(fits);
         names.filter(move |name| name.starts_with(codec))
     });
     // h264 gives a full range picture as yuvj, the range comes back from the tags
     let meta = Meta {
         range: color::Range::MPEG,
-        ..*meta
+        ..meta
     };
     hardware.chain(["libx264"]).find_map(|name| {
         let options = match name {
@@ -510,7 +520,15 @@ fn opened(
             ..Output::default()
         };
         let encoder = encode::context(name, &meta, base, &output, None, false, false)?.ok()?;
-        (encoder.format() == format).then_some(encoder)
+        let target = encoder.format();
+        if target == meta.pixel()
+            || target == Pixel::P010LE
+            || (target == Pixel::YUV444P16LE && name.ends_with("_nvenc"))
+        {
+            Some((encoder, encode::Convert::new(&form.meta, target)))
+        } else {
+            None
+        }
     })
 }
 
@@ -521,7 +539,7 @@ fn writer(clip: (PathBuf, Option<SystemTime>), config: Config, form: Form) -> Wr
         // a large rate fraction does not fit the i32 of a time base
         let base = Rational::from(1.0 / form.fps());
         let total = form.frames();
-        let (mut encoder, mut hardware) = (None::<encoder::video::Encoder>, true);
+        let (mut encoder, mut hardware) = (None::<Encoder>, true);
         // some gpu encoders give packets late
         let mut open: Vec<(i32, Vec<Packet>, u64)> = Vec::new();
         let (mut packet, mut last) = (Packet::empty(), -1);
@@ -553,7 +571,7 @@ fn writer(clip: (PathBuf, Option<SystemTime>), config: Config, form: Form) -> Wr
                 continue;
             }
             if encoder.is_none() {
-                encoder = opened(&form.meta, base, picture.format(), hardware);
+                encoder = opened(&form, base, hardware);
             }
             if encoder.is_none() {
                 return;
@@ -561,16 +579,28 @@ fn writer(clip: (PathBuf, Option<SystemTime>), config: Config, form: Form) -> Wr
             if start {
                 open.push((n, Vec::new(), epoch));
             }
-            picture.set_kind(if start {
-                picture::Type::I
-            } else {
-                picture::Type::None
-            });
-            picture.set_pts(Some(i64::from(n)));
-            let send = |encoder: &mut Option<encoder::video::Encoder>| {
-                encoder
-                    .as_mut()
-                    .is_some_and(|video| video.send_frame(&picture).is_ok())
+            let mut send = |encoder: &mut Option<Encoder>| {
+                let Some((video, convert)) = encoder else {
+                    return false;
+                };
+                let submit = |video: &mut encoder::video::Encoder, frame: &mut frame::Video| {
+                    frame.set_kind(if start {
+                        picture::Type::I
+                    } else {
+                        picture::Type::None
+                    });
+                    frame.set_pts(Some(i64::from(n)));
+                    video.send_frame(frame).is_ok()
+                };
+                let Some(convert) = convert else {
+                    return submit(video, &mut picture);
+                };
+                let Ok(mut packed) = convert.run(&picture, &form.meta) else {
+                    return false;
+                };
+                let sent = submit(video, &mut packed);
+                convert.release(packed);
+                sent
             };
             if !send(&mut encoder) {
                 // a gpu without free memory fails here, the cpu takes this frame again when it starts a piece
@@ -582,12 +612,12 @@ fn writer(clip: (PathBuf, Option<SystemTime>), config: Config, form: Form) -> Wr
                 if open.is_empty() {
                     continue;
                 }
-                encoder = opened(&form.meta, base, picture.format(), false);
+                encoder = opened(&form, base, false);
                 if !send(&mut encoder) {
                     return;
                 }
             }
-            let Some(video) = encoder.as_mut() else {
+            let Some((video, _)) = encoder.as_mut() else {
                 return;
             };
             drain(video, &mut packet, &mut open, place);
@@ -600,12 +630,12 @@ fn writer(clip: (PathBuf, Option<SystemTime>), config: Config, form: Form) -> Wr
 }
 
 fn flush(
-    encoder: &mut Option<encoder::video::Encoder>,
+    encoder: &mut Option<Encoder>,
     packet: &mut Packet,
     open: &mut Vec<(i32, Vec<Packet>, u64)>,
     place: Place,
 ) {
-    if let Some(mut video) = encoder.take()
+    if let Some((mut video, _)) = encoder.take()
         && video.send_eof().is_ok()
     {
         drain(&mut video, packet, open, place);

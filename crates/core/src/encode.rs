@@ -1009,11 +1009,61 @@ impl FramePool {
     }
 }
 
-enum Convert {
-    P010(FramePool),
-    Planar(FramePool, i32),
-    Nv12(FramePool),
-    Scale(Scaler, FramePool),
+enum Packing {
+    P010,
+    Planar(i32),
+    Nv12,
+    Scale(Scaler),
+}
+
+pub(crate) struct Convert {
+    pool: FramePool,
+    packing: Packing,
+}
+
+impl Convert {
+    pub(crate) fn new(meta: &Meta, target: Pixel) -> Option<Self> {
+        if target == meta.pixel() {
+            return None;
+        }
+        let packing = match target {
+            Pixel::P010LE if meta.depth > 8 && !meta.yuv444 => Packing::P010,
+            Pixel::NV12 if meta.pixel() == Pixel::YUV420P => Packing::Nv12,
+            _ => {
+                let storage = match (meta.yuv444, target) {
+                    (true, Pixel::YUV444P10LE) | (false, Pixel::YUV420P10LE) => 10,
+                    (true, Pixel::YUV444P12LE) | (false, Pixel::YUV420P12LE) => 12,
+                    (true, Pixel::YUV444P16LE) | (false, Pixel::YUV420P16LE) => 16,
+                    _ => 0,
+                };
+                if meta.depth > 8 && storage > 0 {
+                    Packing::Planar(storage - i32::from(meta.depth))
+                } else {
+                    Packing::Scale(Scaler::new())
+                }
+            }
+        };
+        Some(Self {
+            pool: FramePool::new(target, meta.width, meta.height),
+            packing,
+        })
+    }
+
+    pub(crate) fn run(&mut self, src: &frame::Video, meta: &Meta) -> Result<frame::Video> {
+        let mut dst = self.pool.acquire();
+        meta.tag(&mut dst);
+        match &mut self.packing {
+            Packing::Planar(shift) => pack_planar(src, &mut dst, *shift),
+            Packing::P010 => pack_p010(src, &mut dst),
+            Packing::Nv12 => pack_nv12(src, &mut dst),
+            Packing::Scale(scaler) => scaler.run(&mut dst, src)?,
+        }
+        Ok(dst)
+    }
+
+    pub(crate) fn release(&mut self, picture: frame::Video) {
+        self.pool.release(picture);
+    }
 }
 
 pub struct Encoder {
@@ -1174,51 +1224,7 @@ impl Encoder {
             Pixel::YUV420P12LE | Pixel::YUV444P12LE => 12,
             _ => crate::decode::depth(target),
         };
-        let convert = if target == meta.pixel() {
-            None
-        } else if target == Pixel::P010LE && meta.depth > 8 && !meta.yuv444 {
-            Some(Convert::P010(FramePool::new(
-                target,
-                meta.width,
-                meta.height,
-            )))
-        } else if meta.depth > 8
-            && matches!(
-                target,
-                Pixel::YUV444P10LE
-                    | Pixel::YUV444P12LE
-                    | Pixel::YUV444P16LE
-                    | Pixel::YUV420P10LE
-                    | Pixel::YUV420P12LE
-                    | Pixel::YUV420P16LE
-            )
-            && meta.yuv444
-                == matches!(
-                    target,
-                    Pixel::YUV444P10LE | Pixel::YUV444P12LE | Pixel::YUV444P16LE
-                )
-        {
-            let storage = if target == Pixel::YUV444P16LE {
-                16
-            } else {
-                depth
-            };
-            Some(Convert::Planar(
-                FramePool::new(target, meta.width, meta.height),
-                i32::from(storage) - i32::from(meta.depth),
-            ))
-        } else if target == Pixel::NV12 && meta.pixel() == Pixel::YUV420P {
-            Some(Convert::Nv12(FramePool::new(
-                Pixel::NV12,
-                meta.width,
-                meta.height,
-            )))
-        } else {
-            Some(Convert::Scale(
-                Scaler::new(),
-                FramePool::new(target, meta.width, meta.height),
-            ))
-        };
+        let convert = Convert::new(meta, target);
         // nvenc starts again after a flush, and a size target needs one encoder for the whole file
         // the lanes give their pictures to it as they are, so it must take them without a change
         let spare: Option<Spare> =
@@ -1346,50 +1352,13 @@ impl Encoder {
         Ok(())
     }
 
-    fn release(&mut self, frame: frame::Video) {
-        match &mut self.convert {
-            Some(
-                Convert::Planar(pool, _)
-                | Convert::P010(pool)
-                | Convert::Nv12(pool)
-                | Convert::Scale(_, pool),
-            ) => pool.release(frame),
-            None => {}
-        }
-    }
-
     pub fn write(&mut self, mut picture: frame::Video, n: i32) -> Result<()> {
-        let mut pooled = false;
-        match &mut self.convert {
-            Some(Convert::Planar(pool, shift)) => {
-                let mut dst = pool.acquire();
-                pack_planar(&picture, &mut dst, *shift);
-                self.meta.tag(&mut dst);
-                picture = dst;
-                pooled = true;
-            }
-            Some(Convert::P010(pool)) => {
-                let mut dst = pool.acquire();
-                pack_p010(&picture, &mut dst);
-                self.meta.tag(&mut dst);
-                picture = dst;
-                pooled = true;
-            }
-            Some(Convert::Nv12(pool)) if picture.format() != Pixel::NV12 => {
-                let mut dst = pool.acquire();
-                pack_nv12(&picture, &mut dst);
-                self.meta.tag(&mut dst);
-                picture = dst;
-                pooled = true;
-            }
-            Some(Convert::Scale(scaler, pool)) => {
-                let mut dst = pool.acquire();
-                self.meta.tag(&mut dst);
-                scaler.run(&mut dst, &picture)?;
-                picture = dst;
-                pooled = true;
-            }
-            _ => {}
+        let mut convert = self
+            .convert
+            .as_mut()
+            .filter(|c| picture.format() != c.pool.format);
+        if let Some(c) = &mut convert {
+            picture = c.run(&picture, &self.meta)?;
         }
         let encoder = self.encoder.as_mut().ok_or("no encoder")?;
         let frames = unsafe { (*encoder.as_ptr()).hw_frames_ctx };
@@ -1401,9 +1370,8 @@ impl Encoder {
                     code => code,
                 }
             };
-            if pooled {
-                self.release(picture);
-                pooled = false;
+            if let Some(c) = convert.take() {
+                c.release(picture);
             }
             if code < 0 {
                 return Err(ffmpeg_next::Error::from(code).into());
@@ -1422,8 +1390,8 @@ impl Encoder {
             .as_mut()
             .ok_or("no encoder")?
             .send_frame(&picture);
-        if pooled {
-            self.release(picture);
+        if let Some(c) = convert {
+            c.release(picture);
         }
         sent?;
         self.drain()?;
