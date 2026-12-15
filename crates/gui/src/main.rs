@@ -66,8 +66,8 @@ fn main() -> Result<(), slint::PlatformError> {
     config::mark();
     interpolini_core::budget::enter(interpolini_core::budget::Class::Interactive);
     config::create();
-    let _ = slint::set_xdg_app_id("interpolini");
     let ui = App::new()?;
+    slint::set_xdg_app_id("interpolini")?;
     let weak = ui.as_weak();
     ui.global::<Keyboard>().on_step(move |back| {
         use slint::platform::{Key, WindowEvent};
