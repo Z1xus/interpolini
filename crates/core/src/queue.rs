@@ -399,6 +399,13 @@ fn encode(
         "encoding with {}{fallback}",
         encoder.name
     )));
+    let mut groups = encoder.distribute(config, frames);
+    if let Some(groups) = &groups {
+        sink(Event::Info(format!(
+            "encoding across {} NVENC sessions",
+            groups.count()
+        )));
+    }
     let fused = packed
         && encoder
             .spare()
@@ -440,13 +447,19 @@ fn encode(
             }
             match item {
                 Encoded::Packets(packets) => encoder.pass(packets)?,
-                Encoded::Picture(picture, n) => encoder.write(picture, n)?,
+                Encoded::Picture(picture, n) => match &mut groups {
+                    Some(groups) => groups.write(&mut encoder, picture, n)?,
+                    None => encoder.write(picture, n)?,
+                },
             }
             count += 1;
             enc_done.store(count, Ordering::Release);
         }
         if enc_abort.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if let Some(groups) = &mut groups {
+            groups.finish(&mut encoder)?;
         }
         match count {
             0 => Err("stopped".into()),

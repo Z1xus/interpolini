@@ -522,26 +522,16 @@ fn engines() -> usize {
         [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf],
     );
     let ask = || unsafe {
-        let names = match cfg!(windows) {
-            true => ("nvcuda.dll", "nvEncodeAPI64.dll"),
-            false => ("libcuda.so.1", "libnvidia-encode.so.1"),
-        };
-        let cuda = libloading::Library::new(names.0).ok()?;
-        let nvenc = libloading::Library::new(names.1).ok()?;
-        let init = cuda.get::<unsafe extern "C" fn(u32) -> i32>(b"cuInit\0");
-        let device = cuda.get::<unsafe extern "C" fn(*mut i32, i32) -> i32>(b"cuDeviceGet\0");
-        let create = cuda
-            .get::<unsafe extern "C" fn(*mut *mut c_void, u32, i32) -> i32>(b"cuCtxCreate_v2\0");
-        let destroy = cuda.get::<unsafe extern "C" fn(*mut c_void) -> i32>(b"cuCtxDestroy_v2\0");
-        let (init, device, create, destroy) =
-            (init.ok()?, device.ok()?, create.ok()?, destroy.ok()?);
+        let nvenc = libloading::Library::new(if cfg!(windows) {
+            "nvEncodeAPI64.dll"
+        } else {
+            "libnvidia-encode.so.1"
+        })
+        .ok()?;
         let instance =
             nvenc.get::<unsafe extern "C" fn(*mut List) -> u32>(b"NvEncodeAPICreateInstance\0");
         let instance = instance.ok()?;
-        let (mut card, mut context) = (0, std::ptr::null_mut());
-        if init(0) != 0 || device(&raw mut card, 0) != 0 || create(&raw mut context, 0, card) != 0 {
-            return None;
-        }
+        let (_device, context) = Device::cuda()?;
         let mut list = List {
             version: version(2),
             reserved: 0,
@@ -580,10 +570,54 @@ fn engines() -> usize {
                 close(encoder);
             }
         }
-        destroy(context);
         found
     };
     *ENGINES.get_or_init(|| ask().unwrap_or(1))
+}
+
+mod groups;
+
+pub(crate) struct Packer(pub(crate) encoder::video::Encoder);
+
+unsafe impl Send for Packer {}
+
+impl Packer {
+    fn drain(&mut self, packets: &mut Vec<Packet>) -> Result<()> {
+        let mut packet = Packet::empty();
+        while received(self.0.receive_packet(&mut packet))? {
+            packets.push(std::mem::replace(&mut packet, Packet::empty()));
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, packets: &mut Vec<Packet>) -> Result<()> {
+        self.0.send_eof()?;
+        self.drain(packets)?;
+        unsafe { ffi::avcodec_flush_buffers(self.0.as_mut_ptr()) };
+        Ok(())
+    }
+
+    pub(crate) fn pack(
+        &mut self,
+        mut picture: frame::Video,
+        n: i32,
+        first: bool,
+        last: bool,
+        packets: &mut Vec<Packet>,
+    ) -> Result<()> {
+        picture.set_pts(Some(i64::from(n)));
+        picture.set_kind(if first {
+            picture::Type::I
+        } else {
+            picture::Type::None
+        });
+        self.0.send_frame(&picture)?;
+        if last {
+            self.end(packets)
+        } else {
+            self.drain(packets)
+        }
+    }
 }
 
 pub type Spare = Arc<dyn Fn() -> Result<encoder::video::Encoder> + Send + Sync>;
@@ -877,7 +911,7 @@ enum Convert {
 
 pub struct Encoder {
     output: format::context::Output,
-    encoder: encoder::video::Encoder,
+    encoder: Option<encoder::video::Encoder>,
     audio: Option<Audio>,
     lanes: Vec<Lane>,
     source: Option<Source>,
@@ -1050,7 +1084,7 @@ impl Encoder {
             });
         Ok(Self {
             output,
-            encoder,
+            encoder: Some(encoder),
             audio,
             held: vec![[0.0; 2]; lanes.len()],
             lanes,
@@ -1091,7 +1125,10 @@ impl Encoder {
     }
 
     fn drain(&mut self) -> Result<()> {
-        while received(self.encoder.receive_packet(&mut self.packet))? {
+        while let Some(encoder) = &mut self.encoder {
+            if !received(encoder.receive_packet(&mut self.packet))? {
+                break;
+            }
             self.mux()?;
         }
         Ok(())
@@ -1103,9 +1140,10 @@ impl Encoder {
 
     pub fn pass(&mut self, packets: Vec<Packet>) -> Result<()> {
         if self.busy {
-            self.encoder.send_eof()?;
+            self.encoder.as_mut().ok_or("no encoder")?.send_eof()?;
             self.drain()?;
-            unsafe { ffi::avcodec_flush_buffers(self.encoder.as_mut_ptr()) };
+            let encoder = self.encoder.as_mut().ok_or("no encoder")?;
+            unsafe { ffi::avcodec_flush_buffers(encoder.as_mut_ptr()) };
             self.busy = false;
         }
         for packet in packets {
@@ -1181,7 +1219,8 @@ impl Encoder {
             }
             _ => {}
         }
-        let frames = unsafe { (*self.encoder.as_ptr()).hw_frames_ctx };
+        let encoder = self.encoder.as_mut().ok_or("no encoder")?;
+        let frames = unsafe { (*encoder.as_ptr()).hw_frames_ctx };
         if !frames.is_null() {
             let mut surface = frame::Video::empty();
             let code = unsafe {
@@ -1206,7 +1245,11 @@ impl Encoder {
             picture::Type::None
         });
         self.busy = true;
-        let sent = self.encoder.send_frame(&picture);
+        let sent = self
+            .encoder
+            .as_mut()
+            .ok_or("no encoder")?
+            .send_frame(&picture);
         if pooled {
             self.release(picture);
         }
@@ -1216,8 +1259,10 @@ impl Encoder {
     }
 
     pub fn finish(&mut self, frames: i32) -> Result<()> {
-        self.encoder.send_eof()?;
-        self.drain()?;
+        if let Some(encoder) = &mut self.encoder {
+            encoder.send_eof()?;
+            self.drain()?;
+        }
         // the lanes of a stopped render can still hold every picture that was sent
         if self.packets.iter().all(|kind| kind.0 == 0) {
             return Err("stopped".into());

@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use ffmpeg_next::{Packet, encoder, ffi, frame, picture};
+use ffmpeg_next::{Packet, frame};
 
 use crate::Result;
 use crate::blend::Blend;
 use crate::budget;
 use crate::config::Blending;
 use crate::decode::{Ahead, Decoder, Meta, PAST, REFERENCES, ahead};
-use crate::encode::{GOP, Spare};
+use crate::encode::{GOP, Packer, Spare};
 use crate::work::{self, Cancel, Receiver, Sender};
 
 pub enum Made {
@@ -32,41 +32,6 @@ struct Part {
     frames: Range<i32>,
     made: Receiver<Result<Made>>,
     read: bool,
-}
-
-struct Packer(encoder::video::Encoder);
-
-unsafe impl Send for Packer {}
-
-impl Packer {
-    fn drain(&mut self, packets: &mut Vec<Packet>) -> Result<()> {
-        let mut packet = Packet::empty();
-        while crate::encode::received(self.0.receive_packet(&mut packet))? {
-            packets.push(std::mem::replace(&mut packet, Packet::empty()));
-        }
-        Ok(())
-    }
-
-    fn end(&mut self, packets: &mut Vec<Packet>) -> Result<()> {
-        self.0.send_eof()?;
-        self.drain(packets)?;
-        unsafe { ffi::avcodec_flush_buffers(self.0.as_mut_ptr()) };
-        Ok(())
-    }
-
-    fn pack(&mut self, mut picture: frame::Video, n: i32, first: bool, last: bool) -> Result<Made> {
-        picture.set_pts(Some(i64::from(n)));
-        if first {
-            picture.set_kind(picture::Type::I);
-        }
-        self.0.send_frame(&picture)?;
-        let mut packets = Vec::new();
-        match last {
-            true => self.end(&mut packets)?,
-            false => self.drain(&mut packets)?,
-        }
-        Ok(Made::Packets(packets))
-    }
 }
 
 #[derive(Default)]
@@ -206,7 +171,9 @@ fn run(lane: Lane) {
             let made_now = match packer.as_mut().filter(|_| packets) {
                 Some(packer) => made_now.and_then(|mut picture| {
                     meta.tag(&mut picture);
-                    packer.pack(picture, n - from, n == first, n + 1 == end)
+                    let mut packets = Vec::new();
+                    packer.pack(picture, n - from, n == first, n + 1 == end, &mut packets)?;
+                    Ok(Made::Packets(packets))
                 }),
                 None => made_now.map(Made::Picture),
             };

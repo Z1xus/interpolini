@@ -606,6 +606,16 @@ impl Device {
         Some(device)
     }
 
+    pub(crate) fn cuda() -> Option<(Arc<Self>, *mut std::ffi::c_void)> {
+        let kind = Gpu::AV_HWDEVICE_TYPE_CUDA;
+        let device = Self::open(gpus().iter().position(|&gpu| gpu == kind)?, kind)?;
+        let context = unsafe {
+            let hw = (*device.0).data.cast::<ffi::AVHWDeviceContext>().as_ref()?;
+            *hw.hwctx.cast::<*mut std::ffi::c_void>().as_ref()?
+        };
+        (!context.is_null()).then_some((device, context))
+    }
+
     pub(crate) fn active(kind: Gpu) -> Option<Arc<Self>> {
         let slot = gpus().iter().position(|&gpu| gpu == kind)?;
         DEVICES[slot].lock().ok()?.upgrade()
