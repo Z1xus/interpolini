@@ -383,7 +383,13 @@ impl Svp {
         })
     }
 
-    pub fn map<M: Map>(self: &Arc<Self>, shape: &Shape, input: Arc<Clip>, map: M) -> Result<Clip> {
+    pub fn map<M: Map>(
+        self: &Arc<Self>,
+        shape: &Shape,
+        input: Arc<Clip>,
+        map: M,
+        lanes: i32,
+    ) -> Result<Clip> {
         let info = shape.info();
         let (need, render, release) = (need::<M>, render::<M>, release::<M>);
         let clip = self.attach(map, |user| unsafe {
@@ -397,6 +403,10 @@ impl Svp {
                 user,
             )
         })?;
+        type Limit = unsafe extern "C" fn(Raw, i32);
+        if let Ok(limit) = unsafe { self.api._library.get::<Limit>(b"osvp_map_parallelism\0") } {
+            unsafe { limit(clip.raw, lanes) };
+        }
         Ok(clip.keep(input))
     }
 

@@ -21,6 +21,7 @@ static PREVIEW: AtomicBool = AtomicBool::new(false);
 static RENDER: AtomicBool = AtomicBool::new(false);
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
 static SOFTWARE: AtomicUsize = AtomicUsize::new(0);
+static GPU: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static CLASS: Cell<Class> = const { Cell::new(Class::Render) };
@@ -32,7 +33,11 @@ thread_local! {
 fn memory() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|line| line.starts_with("MemTotal:"))?;
-    Some(line.split_whitespace().nth(1)?.parse::<usize>().ok()? * 1024)
+    let total = line.split_whitespace().nth(1)?.parse::<usize>().ok()? * 1024;
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    Some(total.min(limit.unwrap_or(total)))
 }
 
 #[cfg(windows)]
@@ -109,10 +114,24 @@ pub(crate) fn svp_threads() -> usize {
         threads(Class::Render)
     };
     let sw = SOFTWARE.load(Ordering::Relaxed);
-    if sw > 0 {
-        base.saturating_sub(sw).max(base.div_ceil(2))
-    } else {
-        base
+    let cpu = base.saturating_sub(sw).max(base.div_ceil(2));
+    cpu.max(GPU.load(Ordering::Relaxed) + 1)
+}
+
+pub(crate) struct GpuWorkers(usize);
+
+impl GpuWorkers {
+    pub(crate) fn new(lanes: usize) -> Self {
+        GPU.fetch_add(lanes, Ordering::Relaxed);
+        crate::svp::retune();
+        Self(lanes)
+    }
+}
+
+impl Drop for GpuWorkers {
+    fn drop(&mut self) {
+        GPU.fetch_sub(self.0, Ordering::Relaxed);
+        crate::svp::retune();
     }
 }
 
@@ -320,7 +339,7 @@ pub fn decode(height: u32) -> usize {
 }
 
 pub fn piece(items: usize) -> usize {
-    items.div_ceil(own()).max(1)
+    (items / own().next_power_of_two()).max(1)
 }
 
 pub fn install<R: Send>(work: impl FnOnce() -> R + Send) -> R {

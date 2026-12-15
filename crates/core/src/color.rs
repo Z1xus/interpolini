@@ -416,10 +416,9 @@ impl Grade {
             };
             unsafe { std::slice::from_raw_parts_mut(raw.data[plane], strides[plane] * rows) }
         });
-        let mut piece = budget::piece(height);
+        let mut piece = budget::piece(if yuv444 { height } else { height / 2 });
         if self.baked.is_none() {
-            let samples = if yuv444 { width * 2 } else { width };
-            piece = piece.max(512_000_usize.div_ceil(samples));
+            piece = piece.max(256_000_usize.div_ceil(width));
         }
         if yuv444 {
             budget::install(|| {
@@ -444,7 +443,7 @@ impl Grade {
                 .zip(u.par_chunks_mut(strides[1]))
                 .zip(v.par_chunks_mut(strides[2]))
                 .enumerate()
-                .with_min_len(piece.div_ceil(2))
+                .with_min_len(piece)
                 .for_each(|(row, ((y, u), v))| {
                     let (top, bottom) = y.split_at_mut(strides[0]);
                     let luma = &from[0].0[row * 2 * from[0].1..];

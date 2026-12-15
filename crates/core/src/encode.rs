@@ -577,10 +577,11 @@ fn head(video: &encoder::video::Encoder) -> Vec<u8> {
     }
 }
 
-fn threads(name: &str) -> usize {
+fn threads(name: &str, height: u32) -> usize {
     let own = budget::own();
     match name {
-        "libx264" | "libx265" => own.min(16),
+        "libx264" => own.min((height as usize / 32).max(1)),
+        "libx265" => own.min(16),
         _ => own,
     }
 }
@@ -632,7 +633,7 @@ pub(crate) fn context(
         video.set_time_base(base);
         video.set_frame_rate(Some(base.invert()));
         video.set_gop(GOP);
-        unsafe { (*video.as_mut_ptr()).thread_count = threads(name) as i32 };
+        unsafe { (*video.as_mut_ptr()).thread_count = threads(name, meta.height) as i32 };
         video.set_colorspace(meta.space);
         video.set_color_range(meta.range);
         video.set_color_primaries(meta.primaries);
@@ -936,7 +937,7 @@ impl Encoder {
         ffmpeg_next::log::set_level(Level::Error);
         let (name, encoder) = opened.ok_or(failure)?;
         let _software = (name.starts_with("lib") && budget::current() == budget::Class::Render)
-            .then(|| budget::SoftwareEncode::new(threads(name)));
+            .then(|| budget::SoftwareEncode::new(threads(name, meta.height)));
         output
             .add_stream(encoder::find_by_name(name))?
             .set_parameters(&encoder);

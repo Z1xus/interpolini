@@ -10,7 +10,7 @@ use crate::decode::Meta;
 use crate::svp::{Clip, Frame, Map, NEEDED, Raw, Shape, Svp};
 use crate::tensorrt::{Support, support};
 use crate::work::Cancel;
-use crate::{Event, Result, Sink};
+use crate::{Event, Result, Sink, budget};
 
 #[repr(C)]
 struct Picture {
@@ -160,6 +160,7 @@ pub fn shutdown() {
 
 pub struct Rife {
     engine: ManuallyDrop<Engine>,
+    _workers: budget::GpuWorkers,
     step: (i64, i64),
     // the radius of the blend that reads this clip, and the frame rates around it
     blend: Option<(i64, i64, i64)>,
@@ -253,7 +254,14 @@ impl Rife {
         if ready != 0 {
             drop(engine);
             let error = last_error(api);
-            return Err(format!("tensorrt could not prepare the model, {error}").into());
+            return Err(format!("rife could not prepare the model, {error}").into());
+        }
+        type Devices = unsafe extern "C" fn(Raw, *mut i32) -> i32;
+        let mut lanes = 2;
+        let devices = unsafe { api._library.get::<Devices>(b"rife_devices\0") }
+            .map_or(1, |count| unsafe { count(raw, &raw mut lanes) });
+        if devices > 1 {
+            sink(Event::Info(format!("rife using {devices} GPUs")));
         }
         let from = source.shape();
         let step = (from.fps.0, from.fps.1 * i64::from(fps));
@@ -271,6 +279,7 @@ impl Rife {
         };
         let rife = Self {
             engine: ManuallyDrop::new(engine),
+            _workers: budget::GpuWorkers::new(lanes as usize),
             step,
             blend,
             last: from.frames - 1,
@@ -278,7 +287,7 @@ impl Rife {
             height: height as usize,
             chroma: meta.shift(),
         };
-        svp.map(&shape, source, rife)
+        svp.map(&shape, source, rife, lanes)
     }
 
     fn place(&self, n: i32) -> (i32, f32) {
