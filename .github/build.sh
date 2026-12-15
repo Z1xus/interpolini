@@ -174,9 +174,9 @@ crates() {
 
 # the rife plugins and ffmpeg
 precotti() {
-  cooked="$work/precotti-$precotti_release-$target"
+  cooked="${PRECOTTI_DIR:-$work/precotti-$precotti_release-$target}"
   export FFMPEG_DIR="$cooked/ffmpeg"
-  [[ ! -d "$cooked" ]] || return 0
+  [[ -z "${PRECOTTI_DIR:-}" && ! -d "$cooked" ]] || return 0
   curl -fsSL "https://github.com/Z1xus/precotti/releases/download/$precotti_release/$target.tar.gz" -o "$work/download"
   check "$work/download" "$precotti_package"
   mkdir "$cooked"
@@ -218,7 +218,11 @@ app() {
     else
       echo "open-svpflow: $svpflow_release"
     fi
-    echo "precotti: $precotti_release"
+    if [[ -n "${PRECOTTI_DIR:-}" ]]; then
+      echo "precotti: local"
+    else
+      echo "precotti: $precotti_release"
+    fi
     rustc -Vv
   } > "$bin/BUILD.txt"
 }
