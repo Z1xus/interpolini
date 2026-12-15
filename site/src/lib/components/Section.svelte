@@ -6,7 +6,7 @@
 	import type { Focus } from "#lib/focus.ts";
 	import { locate, type SectionId } from "#lib/pages.ts";
 	import { usePane } from "#lib/pane.svelte.ts";
-	import { assetOf, curveBlend, initialOf, keyFrameOf, labelOf, selectedOf, type Control } from "#lib/show.ts";
+	import { assetOf, initialOf, keyFrameOf, labelOf, selectedOf, type Control } from "#lib/show.ts";
 	import { hashOf, writeHash } from "#lib/url.ts";
 	import type { Snippet } from "svelte";
 
@@ -24,13 +24,13 @@
 	});
 	const start = () => focus.frame ?? keyFrameOf(focus.show);
 	const initial = () => initialOf(control, focus.show, start());
-	let selected = $state<number | string>(initial());
+	let selected = $state(initial());
 	let copied = $state(false);
 
 	const current = $derived.by<Focus>(() => {
 		const show = focus.show;
 		if (control?.kind === "choose") {
-			const option = control.options[selected as number];
+			const option = control.options[selected];
 			return {
 				...focus,
 				...option.spot,
@@ -40,10 +40,7 @@
 			};
 		}
 		if (control?.kind === "range" && show && "blend" in show) {
-			return { ...focus, show: { blend: { ...show.blend, [control.field]: selected as number } } };
-		}
-		if (control?.kind === "curve" && show && "blend" in show) {
-			return { ...focus, show: { blend: { ...show.blend, ...curveBlend(control, selected as string) } } };
+			return { ...focus, show: { blend: { ...show.blend, [control.field]: selected } } };
 		}
 		return focus;
 	});
@@ -54,7 +51,7 @@
 	};
 
 	const frame = () =>
-		control?.kind === "frames" ? (selected as number) : (current.frame ?? keyFrameOf(current.show));
+		control?.kind === "frames" ? selected : (current.frame ?? keyFrameOf(current.show));
 
 	const linked = () => (control && selected !== initial() ? labelOf(control, selected) : undefined);
 
@@ -63,7 +60,7 @@
 		selected = value ?? initial();
 		if (control?.kind === "frames") {
 			pane.playback.stop();
-			pane.playback.frame = selected as number;
+			pane.playback.frame = selected;
 		}
 	};
 
