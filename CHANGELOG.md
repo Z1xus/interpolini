@@ -2,6 +2,11 @@
 
 ## 0.1.37
 - New: Lossless cut joins clips into one file
+- New: 10-bit and 16-bit input for SVP, RIFE, masking and blending
+- New: Multi-GPU support for SVP, RIFE and NVENC
+- New: TensorRT 11.5 support
+- Changed: One SVP fast mode for all presets
+- Fixed: Missing dock icon on Wayland
 - Fixed: Lossless cut of some HEVC files
 - Fixed: Extra frames at the end of a lossless cut
 
