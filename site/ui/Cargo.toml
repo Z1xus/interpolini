@@ -10,13 +10,13 @@ crate-type = ["cdylib"]
 [workspace]
 
 [dependencies]
-i-slint-backend-winit = { version = "1.18.1", default-features = false, features = ["renderer-femtovg"] }
-slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "unstable-winit-030"] }
-wasm-bindgen = "0.2.129"
-web-sys = { version = "0.3", features = ["Document", "HtmlCanvasElement", "Window", "console"] }
+i-slint-backend-winit = { version = "1.19.1", default-features = false, features = ["renderer-femtovg"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "unstable-winit-030"] }
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3.107", features = ["Document", "HtmlCanvasElement", "Window", "console"] }
 
 [build-dependencies]
-slint-build = "1.18.1"
+slint-build = "1.19.1"
 
 [profile.release]
 opt-level = "z"
@@ -25,4 +25,4 @@ codegen-units = 1
 panic = "abort"
 
 [dev-dependencies]
-i-slint-backend-testing = "1.18.1"
+i-slint-backend-testing = "1.19.1"
