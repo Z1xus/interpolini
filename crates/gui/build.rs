@@ -92,6 +92,10 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs/heads");
+    println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    if let Ok(dir) = env::var("FFMPEG_DIR") {
+        println!("cargo:rustc-link-search=native={dir}/lib");
+    }
     // the system that the app is for, which is not always the system that builds it
     if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|system| system == "windows") {
         winresource::WindowsResource::new()
