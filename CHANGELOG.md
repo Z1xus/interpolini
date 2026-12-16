@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.38
+- New: Hardware tab in Settings to pick GPU, CPU or separate decoding, SVP, RIFE and encoding
+- Changed: Single GPU by default for SVP, RIFE and NVENC, with opt-in multi-GPU
+- Fixed: Multi-GPU crashes, stalls and GPU/iGPU slowdown
+
 ## 0.1.37
 - New: Lossless cut joins clips into one file
 - New: 10-bit and 16-bit input for SVP, RIFE, masking and blending
