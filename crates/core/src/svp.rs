@@ -7,6 +7,7 @@ use libloading::Library;
 
 use crate::budget;
 use crate::config::{Algorithm, Blending, Interpolation, Mask, Masking, Speed, Tuning};
+use crate::hardware;
 use crate::{Error, Result};
 
 const YUV420P8: i32 = 0;
@@ -311,6 +312,102 @@ pub fn retune() {
     }
 }
 
+const GPU_AVAILABLE: u32 = 1 << 0;
+const GPU_COMPILER: u32 = 1 << 1;
+const GPU_IMAGES: u32 = 1 << 2;
+const GPU_UUID: u32 = 1 << 3;
+const GPU_PCI: u32 = 1 << 4;
+
+#[repr(C)]
+struct GpuInfo {
+    size: u32,
+    index: i32,
+    vendor_id: u32,
+    compute_units: u32,
+    unified_memory: i32,
+    flags: u32,
+    name: [c_char; 256],
+    driver: [c_char; 128],
+    uuid: [u8; 16],
+    pci: [u32; 4],
+}
+
+impl Default for GpuInfo {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>() as u32,
+            index: -1,
+            vendor_id: 0,
+            compute_units: 0,
+            unified_memory: -1,
+            flags: 0,
+            name: [0; 256],
+            driver: [0; 128],
+            uuid: [0; 16],
+            pci: [0; 4],
+        }
+    }
+}
+
+fn load_api(directory: &Path) -> std::result::Result<&'static Api, String> {
+    API.get_or_init(|| {
+        let path = directory.join(libloading::library_filename("open_svpflow"));
+        let library = unsafe { Library::new(&path) }
+            .map_err(|error| format!("cannot load {}: {error}", path.display()))?;
+        Api::load(library).map_err(|error| error.to_string())
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+pub(crate) fn gpus(directory: &Path) -> Option<Vec<hardware::Gpu>> {
+    let api = load_api(directory).ok()?;
+    type Query = unsafe extern "C" fn(i32, *mut GpuInfo) -> i32;
+    let query = unsafe { api._library.get::<Query>(b"osvp_gpu_info\0") }.ok()?;
+    let count = unsafe { query(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return Some(Vec::new());
+    }
+    let usable = GPU_AVAILABLE | GPU_COMPILER | GPU_IMAGES;
+    let mut found = Vec::with_capacity(count as usize);
+    for rank in 0..count {
+        let mut info = GpuInfo::default();
+        if unsafe { query(rank, &raw mut info) } == 0 || info.index < 0 {
+            continue;
+        }
+        if (info.flags & usable) != usable {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(info.name.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        let key = if (info.flags & GPU_UUID) != 0 && info.uuid.iter().any(|&b| b != 0) {
+            let mut text = String::with_capacity(5 + 32);
+            text.push_str("uuid:");
+            for byte in info.uuid {
+                use std::fmt::Write;
+                let _ = write!(text, "{byte:02x}");
+            }
+            text
+        } else if (info.flags & GPU_PCI) != 0 {
+            let [d, b, dev, f] = info.pci;
+            format!("pci:{d:04x}:{b:02x}:{dev:02x}.{f:x}")
+        } else {
+            format!("#{rank}")
+        };
+        found.push(hardware::Gpu {
+            index: info.index,
+            name,
+            vendor: info.vendor_id,
+            units: info.compute_units,
+            integrated: info.unified_memory == 1,
+            key,
+        });
+    }
+    Some(found)
+}
+
 impl Svp {
     pub fn load(directory: &Path) -> Result<Arc<Self>> {
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -318,13 +415,7 @@ impl Svp {
             retune();
             return Ok(existing);
         }
-        let api = API.get_or_init(|| {
-            let path = directory.join(libloading::library_filename("open_svpflow"));
-            let library = unsafe { Library::new(&path) }
-                .map_err(|error| format!("cannot load {}: {error}", path.display()))?;
-            Api::load(library).map_err(|error| error.to_string())
-        });
-        let api = api.as_ref().map_err(Clone::clone)?;
+        let api = load_api(directory)?;
         retune();
         let directory = CString::new(directory.to_string_lossy().as_bytes())
             .map_err(|error| error.to_string())?;
@@ -632,9 +723,17 @@ impl Options {
         mask: Option<&Mask>,
         image: Option<&Stencil>,
         dedup: Option<f32>,
-        gpu: bool,
+        gpu: Option<&[i32]>,
         half: bool,
     ) -> Self {
+        let enabled = gpu.is_some();
+        let gpuid = match gpu {
+            Some(ids) if !ids.is_empty() => {
+                let list = ids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+                format!("gpuid:[{list}],")
+            }
+            _ => String::new(),
+        };
         let Interpolation {
             speed,
             tuning,
@@ -647,20 +746,20 @@ impl Options {
         let fast = if fast_mode { "fast:1," } else { "" };
 
         let pel = if speed == Speed::Medium { "" } else { "pel:1," };
-        let gpu_analyse = gpu
+        let gpu_analyse = enabled
             && !animation
             && (matches!(speed, Speed::Medium | Speed::Fast) || budget::machine().cores < 6);
         let lean = if gpu_analyse { "lean:true," } else { "" };
-        let supers = format!("{{{pel}{lean}{fast}gpu:{}}}", u8::from(gpu));
+        let supers = format!("{{{pel}{lean}{fast}gpu:{}}}", u8::from(enabled));
 
         let block = match speed {
             _ if coarse => 32,
-            Speed::Medium if gpu => 8,
+            Speed::Medium if enabled => 8,
             _ => 16,
         };
         let overlap = match speed {
             _ if coarse => 0,
-            Speed::Faster if gpu => 1,
+            Speed::Faster if enabled => 1,
             _ => 2,
         };
         let search = match tuning {
@@ -678,13 +777,13 @@ impl Options {
             Tuning::Weak => ",refine:[{thsad:250,search:{distance:-1,satd:true}}]",
             _ => ",refine:[{thsad:250}]",
         };
-        let exact = if (fast_mode && gpu && !animation) || speed == Speed::Medium {
+        let exact = if (fast_mode && enabled && !animation) || speed == Speed::Medium {
             "exact:false,"
         } else {
             ""
         };
         let analyse = format!(
-            "{{{exact}{fast}block:{{w:{block},overlap:{overlap}}},main:{{search:{{{distance}coarse:{{{search}bad:{{sad:2000}}}}}}}}{refine}}}"
+            "{{{gpuid}{exact}{fast}block:{{w:{block},overlap:{overlap}}},main:{{search:{{{distance}coarse:{{{search}bad:{{sad:2000}}}}}}}}{refine}}}"
         );
 
         let algorithm = match interpolation.algorithm {
@@ -716,7 +815,7 @@ impl Options {
         let dedup = dedup.map_or(String::new(), |limit| format!(",dedup:{limit}"));
         let adaptive = if fast_mode { "adaptive:true," } else { "" };
         let smooth = format!(
-            "{{{fast}{adaptive}rate:{{{rate}}},algo:{algorithm},mask:{{cover:80,area:0,area_sharp:1.2{masking}}},scene:{{{scene}}}{dedup}}}"
+            "{{{gpuid}{fast}{adaptive}rate:{{{rate}}},algo:{algorithm},mask:{{cover:80,area:0,area_sharp:1.2{masking}}},scene:{{{scene}}}{dedup}}}"
         );
 
         let text = |text: String| CString::new(text).unwrap_or_default();

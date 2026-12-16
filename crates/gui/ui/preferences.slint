@@ -1,5 +1,5 @@
 import { Action, Button, Cell, Dropdown, FormRow, Segment, Slider, Switch, Tabs, Theme } from "widgets.slint";
-import { Download, Group, Parts } from "components.slint";
+import { Download, Group, Hint, Parts } from "components.slint";
 import { Prefs } from "types.slint";
 
 export component PreferencesPanel inherits VerticalLayout {
@@ -7,6 +7,11 @@ export component PreferencesPanel inherits VerticalLayout {
     in property <[string]> presets;
     in-out property <bool> updates;
     in-out property <string> section: "General";
+    in property <[string]> gpu-choices;
+    in property <[string]> svp-choices;
+    in property <[string]> rife-choices;
+    in property <string> gpu-note;
+    in property <bool> gpu-alert;
     callback changed();
     callback choose-folder();
     in-out property <string> ffmpeg <=> parts.ffmpeg;
@@ -36,7 +41,7 @@ export component PreferencesPanel inherits VerticalLayout {
             width: self.preferred-width;
             label: "Section";
             grab: true;
-            options: ["General", "Projects", "Components"];
+            options: ["General", "Hardware", "Projects", "Components"];
             value <=> root.section;
         }
     }
@@ -235,6 +240,147 @@ export component PreferencesPanel inherits VerticalLayout {
             }
         }
     }
+    if root.section == "Hardware": VerticalLayout {
+        Group {
+            title: "Default";
+            FormRow {
+                label: "Use";
+                Segment {
+                    fill: true;
+                    label: "Default hardware";
+                    options: ["Auto", "GPU", "CPU"];
+                    value: root.prefs.hardware == "gpu" ? "GPU" : root.prefs.hardware == "cpu" ? "CPU" : "Auto";
+                    changed(choice) => {
+                        root.prefs.hardware = choice == "GPU" ? "gpu" : choice == "CPU" ? "cpu" : "auto";
+                        root.changed();
+                    }
+                }
+            }
+            if root.gpu-choices.length >= 2: FormRow {
+                label: "GPU";
+                Cell {
+                    horizontal-stretch: 1;
+                    Dropdown {
+                        label: "GPU";
+                        height: 22px;
+                        options: root.gpu-choices;
+                        value: root.prefs.gpu == "" ? root.gpu-choices[0] : root.prefs.gpu;
+                        changed(choice) => {
+                            root.prefs.gpu = choice;
+                            root.changed();
+                        }
+                    }
+                }
+            }
+            if root.gpu-note != "": Hint {
+                text: root.gpu-note;
+                alert: root.gpu-alert;
+            }
+        }
+        Group {
+            title: "Advanced";
+            FormRow {
+                label: "Set separately";
+                Cell {
+                    Switch {
+                        label: "Set separately";
+                        checked: root.prefs.stages;
+                        toggled(on) => {
+                            root.prefs.stages = on;
+                            root.changed();
+                        }
+                    }
+                }
+            }
+            if root.prefs.stages: VerticalLayout {
+                FormRow {
+                    label: "Decoding";
+                    Segment {
+                        fill: true;
+                        label: "Decoding";
+                        options: ["Default", "GPU", "CPU"];
+                        value: root.prefs.decoding == "gpu" ? "GPU" : root.prefs.decoding == "cpu" ? "CPU" : "Default";
+                        changed(choice) => {
+                            root.prefs.decoding = choice == "GPU" ? "gpu" : choice == "CPU" ? "cpu" : "";
+                            root.changed();
+                        }
+                    }
+                }
+                FormRow {
+                    label: "SVP";
+                    if root.gpu-choices.length >= 2: Cell {
+                        horizontal-stretch: 1;
+                        Dropdown {
+                            label: "SVP";
+                            height: 22px;
+                            options: root.svp-choices;
+                            value: root.prefs.svp == "" ? "Default" : root.prefs.svp;
+                            changed(choice) => {
+                                root.prefs.svp = choice == "Default" ? "" : choice;
+                                root.changed();
+                            }
+                        }
+                    }
+                    if root.gpu-choices.length < 2: Segment {
+                        fill: true;
+                        label: "SVP";
+                        options: ["Default", "GPU", "CPU"];
+                        value: root.prefs.svp == "gpu" ? "GPU" : root.prefs.svp == "cpu" ? "CPU" : "Default";
+                        changed(choice) => {
+                            root.prefs.svp = choice == "GPU" ? "gpu" : choice == "CPU" ? "cpu" : "";
+                            root.changed();
+                        }
+                    }
+                }
+                Hint {
+                    text: "Also dedup, masking, and blending.";
+                }
+                FormRow {
+                    label: "RIFE";
+                    if root.gpu-choices.length >= 2: Cell {
+                        horizontal-stretch: 1;
+                        Dropdown {
+                            label: "RIFE";
+                            height: 22px;
+                            options: root.rife-choices;
+                            value: root.prefs.rife == "" ? "Default" : root.prefs.rife;
+                            changed(choice) => {
+                                root.prefs.rife = choice == "Default" ? "" : choice;
+                                root.changed();
+                            }
+                        }
+                    }
+                    if root.gpu-choices.length < 2: Text {
+                        horizontal-stretch: 1;
+                        text: "GPU only";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                if root.gpu-choices.length >= 2: Hint {
+                    text: "Needs a GPU.";
+                }
+                FormRow {
+                    label: "Encoding";
+                    Segment {
+                        fill: true;
+                        label: "Encoding";
+                        options: ["Default", "GPU", "CPU"];
+                        value: root.prefs.encoding == "gpu" ? "GPU" : root.prefs.encoding == "cpu" ? "CPU" : "Default";
+                        changed(choice) => {
+                            root.prefs.encoding = choice == "GPU" ? "gpu" : choice == "CPU" ? "cpu" : "";
+                            root.changed();
+                        }
+                    }
+                }
+                Hint {
+                    text: "Used when Encoder is auto.";
+                }
+            }
+        }
+    }
     if root.section == "Projects": VerticalLayout {
         padding-top: 8px;
         padding-bottom: 8px;
@@ -305,6 +451,11 @@ export component Preferences inherits Window {
     in property <[string]> presets <=> panel.presets;
     in-out property <bool> updates <=> panel.updates;
     in-out property <string> section <=> panel.section;
+    in property <[string]> gpu-choices <=> panel.gpu-choices;
+    in property <[string]> svp-choices <=> panel.svp-choices;
+    in property <[string]> rife-choices <=> panel.rife-choices;
+    in property <string> gpu-note <=> panel.gpu-note;
+    in property <bool> gpu-alert <=> panel.gpu-alert;
     callback changed <=> panel.changed;
     callback choose-folder <=> panel.choose-folder;
     in-out property <string> ffmpeg <=> panel.ffmpeg;

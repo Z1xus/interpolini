@@ -7,6 +7,7 @@ use libloading::Library;
 
 use crate::config::{self, Backend};
 use crate::decode::Meta;
+use crate::hardware;
 use crate::svp::{Clip, Frame, Map, NEEDED, Raw, Shape, Svp};
 use crate::tensorrt::{Support, support};
 use crate::work::Cancel;
@@ -123,6 +124,7 @@ struct Engine {
     api: &'static Api,
     raw: Raw,
     models: PathBuf,
+    gpus: Vec<String>,
 }
 
 unsafe impl Send for Engine {}
@@ -219,10 +221,11 @@ impl Rife {
         let api = api
             .as_ref()
             .map_err(|error| format!("cannot load rife, {error}"))?;
+        let gpus = hardware::get().rife;
         let mut idle = idle();
-        let kept = idle
-            .iter()
-            .position(|engine| std::ptr::eq(engine.api, api) && engine.models == models);
+        let kept = idle.iter().position(|engine| {
+            std::ptr::eq(engine.api, api) && engine.models == models && engine.gpus == gpus
+        });
         let kept = kept.map(|index| idle.swap_remove(index));
         // another model frees the gpu first
         if kept.is_none() {
@@ -234,11 +237,36 @@ impl Rife {
             None => {
                 let path = CString::new(models.to_string_lossy().as_bytes())
                     .map_err(|error| error.to_string())?;
-                let raw = unsafe { (api.create)(path.as_ptr()) };
+                type CreateOn =
+                    unsafe extern "C" fn(*const c_char, *const *const c_char, i32) -> Raw;
+                let raw = if !gpus.is_empty() {
+                    if let Ok(create_on) =
+                        unsafe { api._library.get::<CreateOn>(b"rife_create_on\0") }
+                    {
+                        let keys: Vec<CString> = gpus
+                            .iter()
+                            .filter_map(|key| CString::new(key.as_bytes()).ok())
+                            .collect();
+                        let ptrs: Vec<*const c_char> = keys.iter().map(|k| k.as_ptr()).collect();
+                        unsafe { create_on(path.as_ptr(), ptrs.as_ptr(), ptrs.len() as i32) }
+                    } else {
+                        sink(Event::Warning(
+                            "this RIFE plugin can't pick a GPU, using the default".into(),
+                        ));
+                        unsafe { (api.create)(path.as_ptr()) }
+                    }
+                } else {
+                    unsafe { (api.create)(path.as_ptr()) }
+                };
                 if raw.is_null() {
                     return Err(last_error(api).into());
                 }
-                Engine { api, raw, models }
+                Engine {
+                    api,
+                    raw,
+                    models,
+                    gpus,
+                }
             }
         };
 

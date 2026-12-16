@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -5,8 +7,9 @@ use interpolini_core::config::{
     self, Algorithm, Backend, Codec, Config, Container, Effort, Encoder, Engine, Masking, Method,
     Rate, Resolution, Speed, Target, Tuning, Weighting,
 };
+use interpolini_core::hardware::{self, Hardware, Use};
 use interpolini_core::{budget, cache, effort, words};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::clips::pick;
 use crate::editor::{DRAFT, left, settled};
@@ -230,8 +233,26 @@ pub fn save_preferences(ui: &App) {
         .collect();
     let prefs = ui.get_prefs();
     let munch = ui.get_munch();
+    let (gpu_key, svp_key, rife_key) = SAVED_KEYS.with_borrow(|saved| {
+        (
+            saved.gpu.clone(),
+            if saved.svp.is_empty() {
+                "default".to_owned()
+            } else {
+                saved.svp.clone()
+            },
+            if saved.rife.is_empty() {
+                "default".to_owned()
+            } else {
+                saved.rife.clone()
+            },
+        )
+    });
+    fn stage(value: &str) -> &str {
+        if value.is_empty() { "default" } else { value }
+    }
     let mut text = format!(
-        "theme: {}\nmaximized: {}\nlight: {}\nseparate: {}\nrail: {}\ndeck: {}\npreview: {}\nresolution: {}\nupdates: {}\nvolume: {}\nsections: {}\nprojects: {}\nautosave: {}\nasksave: {}\nreopen: {}\nconfirm: {}\nmemory: {}\ncache: {}\nzoom: {}\nfolder: {}\npreset: {}\nsnapping: {}\nautofit: {}\nripple: {}\nscrolling: {}\nsecret: {}\nmunch: {}\nmunchfps: {}\nfry: {}\nloud: {}\n",
+        "theme: {}\nmaximized: {}\nlight: {}\nseparate: {}\nrail: {}\ndeck: {}\npreview: {}\nresolution: {}\nupdates: {}\nvolume: {}\nsections: {}\nprojects: {}\nautosave: {}\nasksave: {}\nreopen: {}\nconfirm: {}\nmemory: {}\ncache: {}\nzoom: {}\nfolder: {}\npreset: {}\nsnapping: {}\nautofit: {}\nripple: {}\nscrolling: {}\nsecret: {}\nhardware: {}\ngpu: {}\nstages: {}\ndecoding: {}\nsvp: {}\nrife: {}\nencoding: {}\nmunch: {}\nmunchfps: {}\nfry: {}\nloud: {}\n",
         ui.get_theme(),
         yes(ui.window().is_maximized()),
         yes(ui.get_light()),
@@ -258,6 +279,17 @@ pub fn save_preferences(ui: &App) {
         yes(prefs.ripple),
         prefs.scrolling,
         yes(prefs.secret),
+        if prefs.hardware.is_empty() {
+            "auto"
+        } else {
+            prefs.hardware.as_str()
+        },
+        gpu_key,
+        yes(prefs.stages),
+        stage(&prefs.decoding),
+        svp_key,
+        rife_key,
+        stage(&prefs.encoding),
         munch.amount,
         munch.fps,
         munch.fry,
@@ -282,6 +314,25 @@ pub fn load_prefs(ui: &App, saved: &str) {
             .and_then(|text| text.parse().ok())
             .unwrap_or(other)
     };
+    let clean = |key: &str| match value(key).map(str::trim) {
+        Some("gpu") => "gpu",
+        Some("cpu") => "cpu",
+        _ => "",
+    };
+    let clean_key = |key: &str| match value(key).map(str::trim) {
+        Some("" | "default") | None => String::new(),
+        Some(other) => other.to_owned(),
+    };
+    SAVED_KEYS.with_borrow_mut(|saved| {
+        saved.gpu = clean_key("gpu: ");
+        saved.svp = clean_key("svp: ");
+        saved.rife = clean_key("rife: ");
+    });
+    let hw_mode = match value("hardware: ").map(str::trim) {
+        Some("gpu") => "gpu",
+        Some("cpu") => "cpu",
+        _ => "auto",
+    };
     ui.set_prefs(Prefs {
         projects: value("projects: ") == Some("yes"),
         autosave: number("autosave: ", 5).clamp(0, 60),
@@ -301,7 +352,15 @@ pub fn load_prefs(ui: &App, saved: &str) {
         ripple: value("ripple: ") == Some("yes"),
         scrolling: value("scrolling: ").unwrap_or("system").into(),
         secret: value("secret: ") == Some("yes"),
+        hardware: hw_mode.into(),
+        gpu: SharedString::new(),
+        stages: value("stages: ") == Some("yes"),
+        decoding: clean("decoding: ").into(),
+        svp: SharedString::new(),
+        rife: SharedString::new(),
+        encoding: clean("encoding: ").into(),
     });
+    sync_prefs_labels(ui);
     ui.set_munch(Munch {
         amount: number("munch: ", 5).clamp(1, 10),
         fps: number("munchfps: ", 0),
@@ -328,19 +387,319 @@ fn limit(ui: &App) {
     let prefs = ui.get_prefs();
     budget::limit(prefs.memory as usize * (1 << 20));
     cache::enable(prefs.cache);
+    apply_hardware(&prefs);
+}
+
+#[derive(Default)]
+struct SavedKeys {
+    gpu: String,
+    svp: String,
+    rife: String,
+}
+
+struct GpuChoice {
+    label: String,
+    key: String,
+    keys: Vec<String>,
+    indices: Vec<i32>,
+    integrated: bool,
+    both: bool,
+}
+
+thread_local! {
+    static SAVED_KEYS: RefCell<SavedKeys> = RefCell::default();
+    static PREFS_WINDOW: RefCell<Option<Weak<Preferences>>> = RefCell::default();
+}
+
+fn gpu_choices() -> Option<Vec<GpuChoice>> {
+    let gpus = hardware::detected_gpus()??;
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    let mut pair_counts: HashMap<(u32, &str, u32), usize> = HashMap::new();
+    for gpu in gpus {
+        *name_counts.entry(&gpu.name).or_default() += 1;
+        if !gpu.integrated {
+            *pair_counts
+                .entry((gpu.vendor, &gpu.name, gpu.units))
+                .or_default() += 1;
+        }
+    }
+    let mut name_seen: HashMap<&str, usize> = HashMap::new();
+    let mut first_discrete: HashMap<(u32, &str, u32), &hardware::Gpu> = HashMap::new();
+    let mut out = Vec::with_capacity(gpus.len() + 1);
+    for gpu in gpus {
+        let seen = name_seen.entry(&gpu.name).or_default();
+        *seen += 1;
+        let mut label = if name_counts[gpu.name.as_str()] > 1 {
+            format!("{} #{seen}", gpu.name)
+        } else {
+            gpu.name.clone()
+        };
+        if gpu.integrated {
+            label.push_str(" (integrated)");
+        }
+        out.push(GpuChoice {
+            label,
+            key: gpu.key.clone(),
+            keys: vec![gpu.key.clone()],
+            indices: vec![gpu.index],
+            integrated: gpu.integrated,
+            both: false,
+        });
+        if !gpu.integrated {
+            let group = (gpu.vendor, gpu.name.as_str(), gpu.units);
+            if pair_counts.get(&group).copied() == Some(2) {
+                if let Some(first) = first_discrete.remove(&group) {
+                    out.push(GpuChoice {
+                        label: format!("{} (both)", gpu.name),
+                        key: format!("{},{}", first.key, gpu.key),
+                        keys: vec![first.key.clone(), gpu.key.clone()],
+                        indices: vec![first.index, gpu.index],
+                        integrated: false,
+                        both: true,
+                    });
+                } else {
+                    first_discrete.insert(group, gpu);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn find_by_key<'a>(choices: &'a [GpuChoice], key: &str) -> Option<&'a GpuChoice> {
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(exact) = choices.iter().find(|c| c.key == key) {
+        return Some(exact);
+    }
+    let parts: Vec<&str> = key.split(',').collect();
+    if parts.len() == 2 {
+        return choices.iter().find(|c| {
+            c.keys.len() == 2
+                && ((c.keys[0] == parts[0] && c.keys[1] == parts[1])
+                    || (c.keys[0] == parts[1] && c.keys[1] == parts[0]))
+        });
+    }
+    None
+}
+
+fn parse_use(value: &str) -> Use {
+    match value {
+        "gpu" => Use::Gpu,
+        "cpu" => Use::Cpu,
+        _ => Use::Auto,
+    }
+}
+
+fn sync_prefs_labels(ui: &App) {
+    let choices = gpu_choices().unwrap_or_default();
+    let multi = choices.len() >= 2;
+    let mut prefs = ui.get_prefs();
+    SAVED_KEYS.with_borrow(|saved| {
+        prefs.gpu = find_by_key(&choices, &saved.gpu)
+            .map(|c| c.label.as_str())
+            .unwrap_or("")
+            .into();
+        prefs.svp = match saved.svp.as_str() {
+            "" => "".into(),
+            "cpu" => if multi { "CPU" } else { "cpu" }.into(),
+            "gpu" => if multi { "" } else { "gpu" }.into(),
+            key => match find_by_key(&choices, key) {
+                Some(choice) if multi => choice.label.as_str().into(),
+                Some(_) => "gpu".into(),
+                None => "".into(),
+            },
+        };
+        prefs.rife = if multi {
+            find_by_key(&choices, &saved.rife)
+                .map(|c| c.label.as_str())
+                .unwrap_or("")
+                .into()
+        } else {
+            "".into()
+        };
+    });
+    ui.set_prefs(prefs);
+}
+
+fn apply_hardware(prefs: &Prefs) {
+    let choices = gpu_choices().unwrap_or_default();
+    let master = parse_use(&prefs.hardware);
+    let (master_key, svp_key, rife_key) =
+        SAVED_KEYS.with_borrow(|saved| (saved.gpu.clone(), saved.svp.clone(), saved.rife.clone()));
+    let master_choice = find_by_key(&choices, &master_key);
+    let decode = if prefs.stages && !prefs.decoding.is_empty() {
+        parse_use(&prefs.decoding)
+    } else {
+        master
+    };
+    let encode = if prefs.stages && !prefs.encoding.is_empty() {
+        parse_use(&prefs.encoding)
+    } else {
+        master
+    };
+    let svp = if prefs.stages && !svp_key.is_empty() {
+        match svp_key.as_str() {
+            "cpu" => None,
+            "gpu" => Some(Vec::new()),
+            key => match find_by_key(&choices, key) {
+                Some(choice) => Some(choice.indices.clone()),
+                None if master == Use::Cpu => None,
+                None => Some(Vec::new()),
+            },
+        }
+    } else if master == Use::Cpu {
+        None
+    } else {
+        Some(master_choice.map_or_else(Vec::new, |c| c.indices.clone()))
+    };
+    let rife = if prefs.stages && !rife_key.is_empty() {
+        find_by_key(&choices, &rife_key).map_or_else(Vec::new, |c| c.keys.clone())
+    } else {
+        master_choice.map_or_else(Vec::new, |c| c.keys.clone())
+    };
+    hardware::set(Hardware {
+        decode,
+        svp,
+        rife,
+        encode,
+    });
+}
+
+fn hardware_note(prefs: &Prefs, found: Option<&[GpuChoice]>) -> (&'static str, bool) {
+    let Some(choices) = found else {
+        return match prefs.hardware.as_str() {
+            "cpu" => ("RIFE needs a GPU and isn't affected.", false),
+            _ => ("", false),
+        };
+    };
+    if choices.is_empty() {
+        return ("No GPU found. SVP will use the CPU.", true);
+    }
+    let missing = SAVED_KEYS.with_borrow(|saved| {
+        let gpu_missing = !saved.gpu.is_empty() && find_by_key(choices, &saved.gpu).is_none();
+        let svp_missing = prefs.stages
+            && !matches!(saved.svp.as_str(), "" | "cpu" | "gpu")
+            && find_by_key(choices, &saved.svp).is_none();
+        let rife_missing =
+            prefs.stages && !saved.rife.is_empty() && find_by_key(choices, &saved.rife).is_none();
+        gpu_missing || svp_missing || rife_missing
+    });
+    if missing {
+        return ("Saved GPU isn't connected. Using the default.", true);
+    }
+    if prefs.hardware == "cpu" {
+        return ("RIFE needs a GPU and isn't affected.", false);
+    }
+    let has_discrete = choices.iter().any(|c| !c.integrated);
+    if !has_discrete {
+        return ("Integrated GPU only. CPU may be faster.", true);
+    }
+    let active = SAVED_KEYS
+        .with_borrow(|saved| find_by_key(choices, &saved.gpu).map(|c| (c.integrated, c.both)))
+        .or_else(|| choices.first().map(|c| (c.integrated, c.both)));
+    if let Some((integrated, both)) = active {
+        if integrated {
+            return ("Integrated GPU. Your discrete GPU is faster.", true);
+        }
+        if both {
+            return ("Splits SVP and RIFE across both GPUs.", false);
+        }
+    }
+    ("", false)
+}
+
+pub fn show_hardware(ui: &App, window: &Preferences) {
+    sync_prefs_labels(ui);
+    let prefs = ui.get_prefs();
+    window.set_prefs(prefs.clone());
+    let found = gpu_choices();
+    let choices = found.as_deref().unwrap_or(&[]);
+    let labels = |items: Vec<SharedString>| ModelRc::new(VecModel::from(items));
+    let gpu_list: Vec<SharedString> = choices
+        .iter()
+        .map(|c| SharedString::from(c.label.as_str()))
+        .collect();
+    let mut svp_list = Vec::with_capacity(gpu_list.len() + 2);
+    svp_list.push(SharedString::from("Default"));
+    svp_list.extend(gpu_list.iter().cloned());
+    svp_list.push(SharedString::from("CPU"));
+    let mut rife_list = Vec::with_capacity(gpu_list.len() + 1);
+    rife_list.push(SharedString::from("Default"));
+    rife_list.extend(gpu_list.iter().cloned());
+    window.set_gpu_choices(labels(gpu_list));
+    window.set_svp_choices(labels(svp_list));
+    window.set_rife_choices(labels(rife_list));
+    let (note, alert) = hardware_note(&prefs, found.as_deref());
+    window.set_gpu_note(note.into());
+    window.set_gpu_alert(alert);
+}
+
+pub fn hardware_ready(ui: &App) {
+    sync_prefs_labels(ui);
+    apply_hardware(&ui.get_prefs());
+    PREFS_WINDOW.with_borrow(|window| {
+        if let Some(window) = window.as_ref().and_then(Weak::upgrade)
+            && window.window().is_visible()
+        {
+            show_hardware(ui, &window);
+        }
+    });
+}
+
+fn update_saved_keys(old: &Prefs, new: &Prefs, choices: &[GpuChoice]) {
+    SAVED_KEYS.with_borrow_mut(|saved| {
+        if new.gpu != old.gpu {
+            saved.gpu = choices
+                .iter()
+                .find(|c| c.label == new.gpu.as_str())
+                .map(|c| c.key.clone())
+                .unwrap_or_default();
+        }
+        if new.svp != old.svp {
+            saved.svp = match new.svp.as_str() {
+                "" | "Default" => String::new(),
+                "CPU" | "cpu" => "cpu".to_owned(),
+                "gpu" => "gpu".to_owned(),
+                label => choices
+                    .iter()
+                    .find(|c| c.label == label)
+                    .map(|c| c.key.clone())
+                    .unwrap_or_default(),
+            };
+        }
+        if new.rife != old.rife {
+            saved.rife = match new.rife.as_str() {
+                "" | "Default" => String::new(),
+                label => choices
+                    .iter()
+                    .find(|c| c.label == label)
+                    .map(|c| c.key.clone())
+                    .unwrap_or_default(),
+            };
+        }
+    });
 }
 
 pub fn attach(ui: &App, window: &Preferences) {
+    PREFS_WINDOW.with_borrow_mut(|slot| *slot = Some(window.as_weak()));
     share_scroll(ui, &window.global::<System>());
     let (weak, shown) = (ui.as_weak(), window.as_weak());
     window.on_changed(move || {
         if let (Some(ui), Some(window)) = (weak.upgrade(), shown.upgrade()) {
-            let snapping = ui.get_prefs().snapping;
+            let old = ui.get_prefs();
+            let new = window.get_prefs();
+            let found = gpu_choices();
+            update_saved_keys(&old, &new, found.as_deref().unwrap_or(&[]));
             ui.set_prefs(Prefs {
-                snapping,
-                ..window.get_prefs()
+                snapping: old.snapping,
+                ..new
             });
             ui.set_updates(window.get_updates());
+            let (note, alert) = hardware_note(&ui.get_prefs(), found.as_deref());
+            window.set_gpu_note(note.into());
+            window.set_gpu_alert(alert);
             apply_scroll(&ui);
             share_scroll(&ui, &window.global::<System>());
             ui.invoke_prefs_changed();

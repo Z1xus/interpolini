@@ -342,7 +342,10 @@ impl Segments {
                 fit.clamp(1, self.most)
             };
             // one more lane on the gpu when its pictures fit in memory
-            let gpu = allow_gpu && lanes > 0 && self.fits > self.most;
+            let gpu = allow_gpu
+                && crate::hardware::get().decode != crate::hardware::Use::Cpu
+                && lanes > 0
+                && self.fits > self.most;
             let total = lanes + usize::from(gpu);
             // one part per active lane plus one spare keeps every lane fed without hoarding gigabytes
             let least = if self.packing() { total + 1 } else { 1 };

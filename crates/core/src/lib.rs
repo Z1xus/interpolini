@@ -33,6 +33,7 @@ mod error;
 mod estimate;
 mod event;
 mod graph;
+pub mod hardware;
 mod lut;
 pub mod mask;
 mod munch;

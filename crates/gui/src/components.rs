@@ -400,6 +400,11 @@ pub fn wire(ui: &App) {
         interpolini_core::support();
         let _ = weak.upgrade_in_event_loop(|ui| show(&ui));
     });
+    let weak = ui.as_weak();
+    services::task("gpus", move |_| {
+        interpolini_core::hardware::gpus();
+        let _ = weak.upgrade_in_event_loop(|ui| settings::hardware_ready(&ui));
+    });
     if MODELS.iter().any(|model| unfinished(model.0)) {
         let weak = ui.as_weak();
         // the downloads of the window share this slot, so two never write the same file
@@ -428,6 +433,7 @@ pub fn wire(ui: &App) {
             window.set_prefs(ui.get_prefs());
             window.set_updates(ui.get_updates());
             window.set_presets(settings::presets());
+            settings::show_hardware(&ui, window);
             refresh(&ui, window);
             themes::paint(&window.global::<Theme>(), &ui.get_theme(), ui.get_light());
             present(window);

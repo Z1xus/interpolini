@@ -539,7 +539,10 @@ fn writer(clip: (PathBuf, Option<SystemTime>), config: Config, form: Form) -> Wr
         // a large rate fraction does not fit the i32 of a time base
         let base = Rational::from(1.0 / form.fps());
         let total = form.frames();
-        let (mut encoder, mut hardware) = (None::<Encoder>, true);
+        let (mut encoder, mut hardware) = (
+            None::<Encoder>,
+            crate::hardware::get().encode != crate::hardware::Use::Cpu,
+        );
         // some gpu encoders give packets late
         let mut open: Vec<(i32, Vec<Packet>, u64)> = Vec::new();
         let (mut packet, mut last) = (Packet::empty(), -1);

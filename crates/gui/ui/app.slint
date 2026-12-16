@@ -80,7 +80,7 @@ export component App inherits Window {
     in property <[string]> models;
     in property <string> tensorrt-need;
     in property <bool> tensorrt-fixable;
-    in-out property <Prefs> prefs: { projects: false, autosave: 5, ask-save: true, zoom: 1, snapping: true, scrolling: "system" };
+    in-out property <Prefs> prefs: { projects: false, autosave: 5, ask-save: true, zoom: 1, snapping: true, scrolling: "system", hardware: "auto" };
     in property <bool> modified;
     in property <float> snapped: -1;
     in property <string> project-name: "Untitled";

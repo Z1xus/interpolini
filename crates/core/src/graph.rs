@@ -12,6 +12,7 @@ use crate::compose::Scaler;
 use crate::config::{self, Blending, Config, Engine, Interpolation, Masking};
 use crate::decode::{Ahead, Decoder, Meta};
 use crate::encode::Spare;
+use crate::hardware;
 use crate::mask::{self, Gray};
 use crate::rife::Rife;
 use crate::segments::{Made, Segments};
@@ -236,8 +237,12 @@ impl Graph {
 
         let plan = Plan::new(source_fps, config);
         let dedup = config.dedup.enabled && config.dedup.threshold > 0.0;
-        if (dedup || plan.pre.is_some() || plan.interpolate)
-            && !decoder.fast_cpu(source_fps, plan.interpolate)
+        let decode = hardware::get().decode;
+        let shortcut =
+            decode == hardware::Use::Auto && decoder.fast_cpu(source_fps, plan.interpolate);
+        if decode != hardware::Use::Cpu
+            && (dedup || plan.pre.is_some() || plan.interpolate)
+            && !shortcut
             && let Some(gpu) = Decoder::gpu_from(clip, &mut decoder)
         {
             sink(Event::Info("decoding on the gpu".into()));
@@ -450,13 +455,20 @@ impl Graph {
         let (pre, target, interpolate, blended) = (*pre, *target, *interpolate, *blended);
         let skipped = interpolate && interpolation.engine == Engine::Svp && pre.is_none();
         let limit = dedup.enabled.then_some(dedup.threshold);
+        let svp_gpu = hardware::get().svp;
         let masked = |input: &Arc<Clip>, open: &mut dyn FnMut(&Arc<Clip>) -> Result<Clip>| match (
             mask, image,
         ) {
             (Some(mask), _) if mask.method == Masking::Peel => {
                 let options = |gpu| Options::new(&helper, "", None, None, None, gpu, fits);
-                let layer = svp.layer(input, &options(true), mask.peel);
-                let layer = layer.or_else(|_| svp.layer(input, &options(false), mask.peel))?;
+                let layer = match svp_gpu.as_deref() {
+                    Some(ids) => {
+                        let single = &ids[..ids.len().min(1)];
+                        svp.layer(input, &options(Some(single)), mask.peel)
+                            .or_else(|_| svp.layer(input, &options(None), mask.peel))?
+                    }
+                    None => svp.layer(input, &options(None), mask.peel)?,
+                };
                 let layer = Arc::new(layer);
                 let bare = Arc::new(svp.peel(input, &layer)?);
                 svp.unpeel(open(&bare)?, input, &layer)
@@ -490,27 +502,32 @@ impl Graph {
                     )
                 };
                 let combine = last && blended && !separate;
-                if combine
-                    && let Ok(clip) = svp.smooth_blend(source, &options(true), weights, blending)
-                {
-                    fused = Fused::Gpu;
-                    return Ok(clip);
-                }
-                if let Ok(clip) = svp.smooth(source, &options(true)) {
-                    return Ok(clip);
-                }
-                if last {
-                    sink(Event::Warning("no opencl gpu, rendering on the cpu".into()));
+                if let Some(ids) = svp_gpu.as_deref() {
+                    if combine
+                        && let Ok(clip) =
+                            svp.smooth_blend(source, &options(Some(ids)), weights, blending)
+                    {
+                        fused = Fused::Gpu;
+                        return Ok(clip);
+                    }
+                    if let Ok(clip) = svp.smooth(source, &options(Some(ids))) {
+                        return Ok(clip);
+                    }
+                    if last {
+                        sink(Event::Warning("no opencl gpu, rendering on the cpu".into()));
+                    }
+                } else if last {
+                    sink(Event::Info("svp on the cpu by hardware setting".into()));
                 }
                 if combine
                     && (meta.depth > 8 || blending.gamma == 1.0)
                     && inline.is_none_or(|mask| mask.method == Masking::Image)
-                    && let Ok(clip) = svp.smooth_blend(source, &options(false), weights, blending)
+                    && let Ok(clip) = svp.smooth_blend(source, &options(None), weights, blending)
                 {
                     fused = Fused::Cpu;
                     return Ok(clip);
                 }
-                svp.smooth(source, &options(false))
+                svp.smooth(source, &options(None))
             };
             if separate && last {
                 masked(input, &mut open)
@@ -758,13 +775,8 @@ pub fn image_into(
             raw.height = height as i32;
             raw.data[0] = dst.as_mut_ptr();
             raw.linesize[0] = row_bytes as i32;
-            raw.buf[0] = ffi::av_buffer_create(
-                dst.as_mut_ptr(),
-                total,
-                Some(noop),
-                std::ptr::null_mut(),
-                0,
-            );
+            raw.buf[0] =
+                ffi::av_buffer_create(dst.as_mut_ptr(), total, Some(noop), std::ptr::null_mut(), 0);
             if raw.buf[0].is_null() {
                 return Err("not enough memory".into());
             }

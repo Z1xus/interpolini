@@ -52,6 +52,9 @@ fn candidates(output: &Output) -> impl Iterator<Item = &'static str> {
         ),
     };
     let (hardware, software) = match output.encoder {
+        config::Encoder::Auto if crate::hardware::get().encode == crate::hardware::Use::Cpu => {
+            (&[][..], Some(software))
+        }
         config::Encoder::Auto => (hardware, Some(software)),
         config::Encoder::Hardware => (hardware, None),
         config::Encoder::Software => (&[][..], Some(software)),
