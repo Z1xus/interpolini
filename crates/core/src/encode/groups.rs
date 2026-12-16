@@ -7,23 +7,6 @@ use ffmpeg_next::{Packet, format, frame};
 use super::{Effort, Encoder, GOP, Output, Packer, budget, config, context, engines, head};
 use crate::{Result, work};
 
-fn cards() -> usize {
-    let count = || unsafe {
-        let lib = libloading::Library::new(if cfg!(windows) {
-            "nvcuda.dll"
-        } else {
-            "libcuda.so.1"
-        })
-        .ok()?;
-        let get = lib
-            .get::<unsafe extern "C" fn(*mut i32) -> i32>(b"cuDeviceGetCount\0")
-            .ok()?;
-        let mut count = 0;
-        (get(&mut count) == 0).then_some(count as usize)
-    };
-    count().unwrap_or(1)
-}
-
 type Job = JoinHandle<Result<(Packer, Vec<Packet>)>>;
 
 pub(crate) struct Groups {
@@ -50,13 +33,12 @@ impl Encoder {
         {
             return None;
         }
-        let count = cards();
         let same = if self.name == "h264_nvenc" {
             engines()
         } else {
             1
         };
-        if count <= 1 && same == 1 {
+        if same <= 1 {
             return None;
         }
         let main = self.encoder.as_ref()?;
@@ -75,16 +57,12 @@ impl Encoder {
         let frames = frames as usize;
         let limit = (room / 48).min(frames / 96);
         let mut idle = Vec::new();
-        for index in (1..count).chain((1..same).map(|_| 0)) {
+        for _ in 1..same {
             if idle.len() + 1 >= limit {
                 break;
             }
-            let mut other = config.clone();
-            if index != 0 {
-                other.options = format!("-gpu {index}");
-            }
             if let Some(Ok(video)) =
-                context(&self.name, &self.meta, self.base, &other, None, true, false)
+                context(&self.name, &self.meta, self.base, config, None, true, false)
                 && video.format() == main.format()
                 && unsafe { (*video.as_ptr()).has_b_frames == (*main.as_ptr()).has_b_frames }
                 && head(&video) == header

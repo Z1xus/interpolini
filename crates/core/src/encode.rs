@@ -249,6 +249,18 @@ pub fn probe_child() -> bool {
     true
 }
 
+fn explicit_nvenc_gpu(output: &Output) -> bool {
+    pairs(&output.options).any(|(key, value)| key == "gpu" && value != "0")
+}
+
+fn candidate_available(output: &Output, name: &str, opens: &[&str]) -> bool {
+    if name.starts_with("lib") || opens.contains(&name) {
+        return true;
+    }
+    let crashed = CRASHED.get().map(Vec::as_slice).unwrap_or_default();
+    explicit_nvenc_gpu(output) && name.ends_with("_nvenc") && !crashed.contains(&name)
+}
+
 // what the effort sets on the encoder that a render picks, or what the options set in its place
 pub fn effort(output: &Output, effort: Effort) -> String {
     let keys = ["preset", "quality", "compression_level"];
@@ -261,9 +273,8 @@ pub fn effort(output: &Output, effort: Effort) -> String {
     let chosen = pairs(&output.options)
         .find(|pair| pair.0 == "c:v")
         .map(|pair| pair.1);
-    let picked = chosen.or_else(|| {
-        candidates(output).find(|name| name.starts_with("lib") || opens.contains(name))
-    });
+    let picked =
+        chosen.or_else(|| candidates(output).find(|name| candidate_available(output, name, opens)));
     let Some(name) = picked else {
         return "No hardware encoder for this codec".into();
     };
@@ -325,8 +336,9 @@ fn options(name: &str, output: &Output, sized: bool, packed: bool) -> Dictionary
     let fresh = (family == Some("nvenc")).then_some(("forced-idr", "1"));
     // b-frames reorder packets across engines
     let ordered = (family == Some("nvenc") && packed).then_some(("bf", "0"));
+    let gpu = (family == Some("nvenc")).then_some(("gpu", "0"));
     let pairs = preset.into_iter().chain(rate.iter().copied());
-    let pairs = pairs.chain(split);
+    let pairs = pairs.chain(split).chain(gpu);
     let mut options = Dictionary::new();
     // a part of a reused encoder must start with an idr, and packed parts must stay in order, whatever the options say
     let forced = ordered.into_iter().chain(fresh);
@@ -657,7 +669,9 @@ pub(crate) fn context(
 ) -> Option<std::result::Result<encoder::video::Encoder, String>> {
     let codec = encoder::find_by_name(name)?;
     let shared = match name.rsplit('_').next() {
-        Some("nvenc") if !pairs(&config.options).any(|(key, _)| key == "gpu") => {
+        Some("nvenc")
+            if pairs(&config.options).all(|(key, value)| key != "gpu" || value == "0") =>
+        {
             Device::active(Gpu::AV_HWDEVICE_TYPE_CUDA)
         }
         Some("vaapi") => Device::active(Gpu::AV_HWDEVICE_TYPE_VAAPI),
@@ -1125,17 +1139,18 @@ impl Encoder {
         if hardware && PROBING.load(Ordering::Relaxed) {
             find_encoders();
         }
+        let explicit_gpu = explicit_nvenc_gpu(config);
         let names: Vec<&str> = match chosen {
             Some(pair) => vec![pair.1],
             None => match opens() {
                 Some(opens) => candidates(config)
-                    .filter(|name| name.starts_with("lib") || opens.contains(name))
+                    .filter(|name| candidate_available(config, name, opens))
                     .collect(),
                 None => candidates(config).collect(),
             },
         };
         let pack = |name: &str| {
-            packed && rate.is_none() && name.ends_with("_nvenc") && two_engines()
+            packed && rate.is_none() && name.ends_with("_nvenc") && !explicit_gpu && two_engines()
         };
         // the encoders that do not fit this computer fail without a word
         // nvenc lists 4:4:4 for av1 as well, but the gpu has none, so each encoder tries 4:2:0 after it
