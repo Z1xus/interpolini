@@ -46,6 +46,7 @@ fn numbers(version: &str) -> Option<Vec<u32>> {
 // github sends the latest release page to the page of its tag
 fn newest() -> Option<String> {
     let config = ureq::Agent::config_builder()
+        .tls_config(crate::tls())
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
@@ -68,6 +69,7 @@ fn changelog(version: &str) -> Option<String> {
 // a stalled connection fails, so a closing app does not wait for it
 fn small() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
+        .tls_config(crate::tls())
         .timeout_global(Some(Duration::from_secs(20)))
         .build();
     ureq::Agent::new_with_config(config)

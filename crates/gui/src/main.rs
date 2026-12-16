@@ -40,6 +40,20 @@ slint::include_modules!();
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("COMMIT"), ")");
 
+pub fn tls() -> ureq::tls::TlsConfig {
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        ureq::tls::TlsConfig::builder().build()
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build()
+    }
+}
+
 // the system is asked on another thread, the answers take a moment
 fn details(ui: &App, state: &Shared) -> impl FnOnce() -> String + Send + use<> {
     let config = editor::settled(lock(state).current(ui)).to_ini();

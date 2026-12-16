@@ -113,7 +113,7 @@ esac
 
 # gets an archive, checks it against its pinned hash and unpacks it into the work folder
 unpack() {
-  curl -fsSL "$1" -o "$work/download"
+  curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "$1" -o "$work/download"
   check "$work/download" "$2"
   tar -xf "$work/download" -C "$work"
   rm "$work/download"
@@ -140,7 +140,7 @@ if $need_app && [[ "$target" == x86_64-pc-windows-msvc && "$(uname -s)" == Linux
     xwin="$work/cargo-xwin"
     if [[ ! -x "$xwin/cargo-xwin" ]]; then
       mkdir -p "$xwin"
-      curl -fsSL "https://github.com/rust-cross/cargo-xwin/releases/download/$xwin_version/cargo-xwin-$xwin_version.x86_64-unknown-linux-musl.tar.gz" -o "$work/download"
+      curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/rust-cross/cargo-xwin/releases/download/$xwin_version/cargo-xwin-$xwin_version.x86_64-unknown-linux-musl.tar.gz" -o "$work/download"
       check "$work/download" "$xwin_package"
       tar -xzf "$work/download" -C "$xwin"
       rm "$work/download"
@@ -168,7 +168,7 @@ precotti() {
   cooked="${PRECOTTI_DIR:-$work/precotti-$precotti_release-$target}"
   export FFMPEG_DIR="$cooked/ffmpeg"
   [[ -z "${PRECOTTI_DIR:-}" && ! -d "$cooked" ]] || return 0
-  curl -fsSL "https://github.com/Z1xus/precotti/releases/download/$precotti_release/$target.tar.gz" -o "$work/download"
+  curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/Z1xus/precotti/releases/download/$precotti_release/$target.tar.gz" -o "$work/download"
   check "$work/download" "$precotti_package"
   mkdir "$cooked"
   # from a pipe: gnu tar takes a path with a drive letter for a host
@@ -222,7 +222,7 @@ app() {
 svpflow() {
   local source="${SVPFLOW_DIR:-$work/open-svpflow-$svpflow_release-$target}"
   if [[ -z "${SVPFLOW_DIR:-}" && ! -d "$source" ]]; then
-    curl -fsSL "https://github.com/Z1xus/open-svpflow/releases/download/$svpflow_release/$target.zip" -o "$work/download"
+    curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/Z1xus/open-svpflow/releases/download/$svpflow_release/$target.zip" -o "$work/download"
     check "$work/download" "$svpflow_package"
     if command -v unzip > /dev/null 2>&1; then
       unzip -q "$work/download" -d "$source"
@@ -248,7 +248,7 @@ setup() {
   # bash must not change the options with a slash into paths
   local -x MSYS2_ARG_CONV_EXCL='*'
   if [[ ! -d "$inno" ]]; then
-    curl -fsSL "https://github.com/jrsoftware/issrc/releases/download/is-${inno_version//./_}/innosetup-$inno_version-x64.exe" -o "$work/inno.exe"
+    curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/jrsoftware/issrc/releases/download/is-${inno_version//./_}/innosetup-$inno_version-x64.exe" -o "$work/inno.exe"
     check "$work/inno.exe" "$inno_package"
     "$work/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 "/DIR=$(cygpath -w "$inno")"
     rm "$work/inno.exe"

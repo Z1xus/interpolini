@@ -145,7 +145,7 @@ jobs:
           for folder in */; do
             (
               find "$folder" -exec touch -h -t 198001010000 {} +
-              find "$folder" -type f -print0 | sort -z | xargs -0 zip -X -q "${folder%/}.zip"
+              find "$folder" -type f -print0 | sort -z | xargs -0 zip -9 -X -q "${folder%/}.zip"
             ) &
             pids+=("$!")
           done

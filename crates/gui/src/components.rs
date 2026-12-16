@@ -146,6 +146,7 @@ pub fn download(url: &str, sha: &str, to: &Path, report: Report, stop: &Cancel) 
 fn fetch(url: &str, sha: &str, part: &Path, report: Report, stop: &Cancel) -> Outcome {
     // a stalled connection fails, so a closing app does not wait for it
     let config = ureq::Agent::config_builder()
+        .tls_config(crate::tls())
         .timeout_resolve(Some(Duration::from_secs(15)))
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))

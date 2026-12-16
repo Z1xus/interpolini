@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [profile.release]
+opt-level = "z"
 panic = "abort"
 strip = true
 lto = "thin"
@@ -17,3 +18,6 @@ codegen-units = 1
 
 [profile.release.package."*"]
 codegen-units = 16
+
+[profile.release.package.interpolini-core]
+opt-level = 3

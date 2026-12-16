@@ -18,9 +18,9 @@ rmp-serde = "1.3.1"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "unstable-winit-030", "accessibility"] }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6.0", default-features = false }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = { version = "0.14.5", default-features = false }
 
 [build-dependencies]
@@ -32,3 +32,9 @@ rustix = { version = "1.1.6", features = ["event"] }
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
