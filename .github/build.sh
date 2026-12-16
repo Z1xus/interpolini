@@ -232,7 +232,12 @@ svpflow() {
   if [[ -z "${SVPFLOW_DIR:-}" && ! -d "$source" ]]; then
     curl -fsSL "https://github.com/Z1xus/open-svpflow/releases/download/$svpflow_release/$target.zip" -o "$work/download"
     check "$work/download" "$svpflow_package"
-    unzip -q "$work/download" -d "$source"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$work/download" -d "$source"
+    else
+      mkdir -p "$source"
+      (cd "$source" && cmake -E tar xf "$work/download")
+    fi
     rm "$work/download"
   fi
   cp "$source"/"$prefix"{open_svpflow,svpflow1_vs,svpflow2_vs}"$suffix" "$bin/"
