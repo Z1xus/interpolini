@@ -53,8 +53,10 @@ esac
 
 root="$(pwd -P)"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+python=python3
 work="$root/target/ci"
-if command -v cygpath >/dev/null 2>&1; then
+if command -v cygpath > /dev/null 2>&1; then
+  python=python
   root="$(cygpath -m "$root")"
   cargo_home="$(cygpath -m "$cargo_home")"
   work="$(cygpath -m "$work")"
@@ -65,7 +67,7 @@ bin="$stage"
 [[ "$target" == *-apple-darwin ]] && bin="$stage/interpolini.app/Contents/MacOS"
 mkdir -p "$work" "$bin" "$stage/licenses"
 git() { command git -c safe.directory="$root" "$@"; }
-sha() { sha256sum "$@" 2>/dev/null || shasum -a 256 "$@"; }
+sha() { sha256sum "$@" 2> /dev/null || shasum -a 256 "$@"; }
 # stops when a download is not the file that is pinned
 # an old bash, like the one of macos, does not stop for a test in [[ ]] alone
 check() {
@@ -76,9 +78,16 @@ check() {
 }
 
 flags=("--remap-path-prefix=$root=/src" "--remap-path-prefix=$cargo_home=/cargo")
+need_app=false
+for part in "${parts[@]}"; do
+  [[ "$part" == app ]] && need_app=true
+done
+if $need_app && rustc -vV | grep -q 'nightly'; then
+  flags+=(-Z threads=0)
+fi
 case "$target" in
   x86_64-pc-windows-msvc)
-    if [[ "$(uname -s)" != Linux ]]; then
+    if $need_app && [[ "$(uname -s)" != Linux ]]; then
       msvc_bin="$(cygpath -u "${VCToolsInstallDir:?Windows build tools are not initialized}")/bin/Hostx64/x64"
       test -f "$msvc_bin/link.exe"
       export PATH="$msvc_bin:$PATH"
@@ -89,7 +98,10 @@ case "$target" in
     flags+=(-C target-cpu=x86-64-v3 -C target-feature=+crt-static -C link-arg=/Brepro)
     ;;
   x86_64-unknown-linux-gnu)
-    flags+=(-C target-cpu=x86-64-v3 -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN')
+    flags+=(-C target-cpu=x86-64-v3 -C "link-arg=-Wl,--disable-new-dtags,-rpath,\$ORIGIN")
+    if $need_app && rustc -vV | grep -q 'nightly'; then
+      flags+=(-Z unstable-options -C linker-features=+lld)
+    fi
     ;;
   aarch64-apple-darwin)
     flags+=(-C 'link-arg=-Wl,-rpath,@loader_path')
@@ -123,16 +135,19 @@ if [[ "$target" == *-apple-darwin && "$(uname -s)" == Linux ]]; then
   build=(env "BINDGEN_EXTRA_CLANG_ARGS_$target=$headers" cargo zigbuild)
 fi
 # on linux, windows is built with clang and the sdk of microsoft, which cargo-xwin gets and sets up
-if [[ "$target" == x86_64-pc-windows-msvc && "$(uname -s)" == Linux ]]; then
-  xwin="$work/cargo-xwin"
-  if [[ ! -x "$xwin/cargo-xwin" ]]; then
-    mkdir -p "$xwin"
-    curl -fsSL "https://github.com/rust-cross/cargo-xwin/releases/download/$xwin_version/cargo-xwin-$xwin_version.x86_64-unknown-linux-musl.tar.gz" -o "$work/download"
-    check "$work/download" "$xwin_package"
-    tar -xzf "$work/download" -C "$xwin"
-    rm "$work/download"
+if $need_app && [[ "$target" == x86_64-pc-windows-msvc && "$(uname -s)" == Linux ]]; then
+  if ! command -v cargo-xwin > /dev/null 2>&1; then
+    xwin="$work/cargo-xwin"
+    if [[ ! -x "$xwin/cargo-xwin" ]]; then
+      mkdir -p "$xwin"
+      curl -fsSL "https://github.com/rust-cross/cargo-xwin/releases/download/$xwin_version/cargo-xwin-$xwin_version.x86_64-unknown-linux-musl.tar.gz" -o "$work/download"
+      check "$work/download" "$xwin_package"
+      tar -xzf "$work/download" -C "$xwin"
+      rm "$work/download"
+    fi
+    export PATH="$xwin:$PATH"
   fi
-  export PATH="$xwin:$PATH" XWIN_CACHE_DIR="$work/xwin"
+  export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$work/xwin}"
   rustup target add "$target"
   eval "$(cargo xwin env --target "$target")"
   # the flags of cargo-xwin stay, and one variable for all flags would replace them
@@ -147,30 +162,6 @@ SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
 export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
-
-# the license texts of the crates of the project in this folder: each text one time, under the crates that have it
-crates() {
-  local texts="$work/licenses-$RANDOM" crate folder file text
-  mkdir -p "$texts"
-  cargo tree --locked --target "$target" -e normal,build --prefix none --format '{p}' \
-    | awk '$2 ~ /^v/ && NF == 2 { print $1 "-" substr($2, 2) }' | sort -u | while read -r crate; do
-    for folder in "$cargo_home"/registry/src/*/"$crate"; do
-      for file in "$folder"/LICEN[SC]E* "$folder"/license* "$folder"/COPYING* "$folder"/NOTICE* "$folder"/UNLICENSE*; do
-        [[ -f "$file" ]] || continue
-        text="$texts/$(sha "$file" | cut -c1-16)"
-        echo "$crate" >> "$text.crates"
-        cp "$file" "$text.text"
-      done
-    done
-  done
-  for text in "$texts"/*.text; do
-    sort -u "${text%.text}.crates" | tr '\n' ' '
-    printf '\n\n'
-    cat "$text"
-    printf '\n\n'
-  done > "$1"
-  rm -rf "$texts"
-}
 
 # the rife plugins and ffmpeg
 precotti() {
@@ -207,7 +198,8 @@ app() {
     version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
     sed "s/VERSION/$version/" .github/Info.plist > "$stage/interpolini.app/Contents/Info.plist"
   fi
-  crates "$stage/licenses/crates.txt"
+  cargo tree --locked --target "$target" -e normal,build --prefix none --format '{p}' \
+    | "$python" .github/licenses.py "$cargo_home" > "$stage/licenses/crates.txt"
   cp "$FFMPEG_DIR/LICENSE.txt" "$stage/licenses/ffmpeg.txt"
   cp crates/core/words/LICENSE "$stage/licenses/bip39.txt"
   {
@@ -232,7 +224,7 @@ svpflow() {
   if [[ -z "${SVPFLOW_DIR:-}" && ! -d "$source" ]]; then
     curl -fsSL "https://github.com/Z1xus/open-svpflow/releases/download/$svpflow_release/$target.zip" -o "$work/download"
     check "$work/download" "$svpflow_package"
-    if command -v unzip >/dev/null 2>&1; then
+    if command -v unzip > /dev/null 2>&1; then
       unzip -q "$work/download" -d "$source"
     else
       mkdir -p "$source"

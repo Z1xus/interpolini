@@ -12,5 +12,8 @@ publish = false
 [profile.release]
 panic = "abort"
 strip = true
-lto = true
+lto = "thin"
 codegen-units = 1
+
+[profile.release.package."*"]
+codegen-units = 16

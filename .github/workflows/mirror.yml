@@ -40,6 +40,9 @@ jobs:
           curl -sS --fail-with-body "${auth[@]}" "$api/releases?limit=50" | jq -r '.[3:][].tag_name' | while read -r tag; do
             curl -sS --fail-with-body "${auth[@]}" -X DELETE "$api/releases/tags/$tag"
           done
+          uploads=()
           for file in "$RUNNER_TEMP"/dist/*; do
-            curl -sS --fail-with-body "${auth[@]}" -F "attachment=@$file" "$api/releases/$id/assets?name=${file##*/}" > /dev/null
+            if ((${#uploads[@]})); then uploads+=(--next); fi
+            uploads+=(-sS --fail-with-body "${auth[@]}" -F "attachment=@$file" "$api/releases/$id/assets?name=${file##*/}")
           done
+          curl --parallel --parallel-max 3 --fail-early "${uploads[@]}" > /dev/null

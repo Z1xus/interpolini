@@ -56,7 +56,7 @@ On Linux you can also [add it to the app menu](docs/linux.md).
 
 ## Build
 
-You need [Rust](https://rustup.rs) and [clang](https://clang.llvm.org) (on Linux also the dev packages for ALSA, fontconfig, Wayland and X11).
+You need [Rust](https://rustup.rs), [clang](https://clang.llvm.org) and Python 3 (on Linux also the dev packages for ALSA, fontconfig, Wayland and X11).
 
 ```sh
 bash .github/build.sh x86_64-unknown-linux-gnu  # Linux
