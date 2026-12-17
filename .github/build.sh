@@ -78,9 +78,17 @@ need_app=false
 for part in "${parts[@]}"; do
   [[ "$part" == app ]] && need_app=true
 done
-if $need_app && rustc -vV | grep -q 'nightly'; then
+is_nightly=false
+if $need_app && [[ "$(rustc -vV)" == *nightly* ]]; then
+  is_nightly=true
   flags+=(-Z threads=0)
+  export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
 fi
+ensure_target() {
+  local sysroot
+  sysroot="$(rustc --print sysroot)"
+  [[ -d "$sysroot/lib/rustlib/$1" ]] || rustup target add "$1"
+}
 case "$target" in
   x86_64-pc-windows-msvc)
     if $need_app && [[ "$(uname -s)" != Linux ]]; then
@@ -95,7 +103,7 @@ case "$target" in
     ;;
   x86_64-unknown-linux-gnu)
     flags+=(-C target-cpu=x86-64-v3 -C "link-arg=-Wl,--disable-new-dtags,-rpath,\$ORIGIN")
-    if $need_app && rustc -vV | grep -q 'nightly'; then
+    if $is_nightly; then
       flags+=(-Z unstable-options -C linker-features=+lld)
     fi
     ;;
@@ -118,7 +126,7 @@ unpack() {
 # on linux, macos is built with clang, lld and the apple sdk
 build=(cargo build)
 if $need_app && [[ "$target" == *-apple-darwin && "$(uname -s)" == Linux ]]; then
-  export SDKROOT="$work/MacOSX$sdk_version.sdk"
+  export SDKROOT="${SDKROOT:-$work/MacOSX$sdk_version.sdk}"
   [[ -d "$SDKROOT" ]] || unpack "https://github.com/joseluisq/macosx-sdks/releases/download/$sdk_version/MacOSX$sdk_version.sdk.tar.xz" "$sdk_package"
   target_env="${target//-/_}"
   # shellcheck disable=SC2163
@@ -151,7 +159,7 @@ if $need_app && [[ "$target" == x86_64-pc-windows-msvc && "$(uname -s)" == Linux
     export PATH="$xwin:$PATH"
   fi
   export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$work/xwin}"
-  rustup target add "$target"
+  ensure_target "$target"
   eval "$(cargo xwin env --target "$target")"
   # the flags of cargo-xwin stay, and one variable for all flags would replace them
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS ${flags[*]}"
@@ -181,7 +189,7 @@ precotti() {
 
 app() {
   precotti
-  rustup target add "$target"
+  ensure_target "$target"
   "${build[@]}" --release --locked --target "$target"
   cp "target/$target/release/interpolini$exe" "target/$target/release/interpolini-cli$exe" "$bin/"
   cp LICENSE "$stage/"
@@ -247,10 +255,27 @@ rife() {
 }
 
 setup() {
-  local inno="$work/inno-$inno_version"
+  local inno="${INNO_DIR:-$work/inno-$inno_version}"
+  if [[ "$(uname -s)" == Linux ]]; then
+    local abs_out="$output"
+    [[ "$inno" == /* ]] || inno="$root/$inno"
+    [[ "$abs_out" == /* ]] || abs_out="$root/$abs_out"
+    local -x WINEPREFIX="${WINEPREFIX:-$work/wine}"
+    local -x WINEDEBUG=-all
+    local -x WINEDLLOVERRIDES='mscoree,mshtml='
+    if [[ ! -f "$inno/ISCC.exe" ]]; then
+      mkdir -p "$inno"
+      curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/jrsoftware/issrc/releases/download/is-${inno_version//./_}/innosetup-$inno_version-x64.exe" -o "$work/inno.exe"
+      check "$work/inno.exe" "$inno_package"
+      xvfb-run -a wine "$work/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 "/DIR=Z:${inno//\//\\}"
+      rm "$work/inno.exe"
+    fi
+    wine "$inno/ISCC.exe" "/Doutput=Z:${abs_out//\//\\}" "/Dname=$name" .github/installer.iss
+    return
+  fi
   # bash must not change the options with a slash into paths
   local -x MSYS2_ARG_CONV_EXCL='*'
-  if [[ ! -d "$inno" ]]; then
+  if [[ ! -f "$inno/ISCC.exe" ]]; then
     curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/jrsoftware/issrc/releases/download/is-${inno_version//./_}/innosetup-$inno_version-x64.exe" -o "$work/inno.exe"
     check "$work/inno.exe" "$inno_package"
     "$work/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 "/DIR=$(cygpath -w "$inno")"
