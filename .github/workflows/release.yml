@@ -20,9 +20,9 @@ jobs:
             container: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
           - runner: ubuntu-24.04
             target: x86_64-pc-windows-msvc
-          - runner: macos-15
+          - runner: ubuntu-24.04
             target: aarch64-apple-darwin
-          - runner: macos-15
+          - runner: ubuntu-24.04
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
@@ -61,20 +61,24 @@ jobs:
           apt-get install -y --no-install-recommends clang pkg-config python3 unzip xz-utils \
             libasound2-dev libfontconfig-dev libxkbcommon-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev
       - name: Cross tools
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld llvm
-      - name: Apple tools
-        if: runner.os == 'macOS'
-        run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          sudo apt-get install -y --no-install-recommends clang lld llvm
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
         run: |
           bash .github/build.sh "$TARGET" dist app svpflow rife
-          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
-            for exe in dist/*/*.app/Contents/MacOS/interpolini{,-cli}; do lipo "$exe" -verify_arch x86_64; done
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+            for exe in dist/*/*.app/Contents/MacOS/interpolini{,-cli}; do
+              file "$exe" | grep -q 'Mach-O 64-bit arm64'
+              llvm-objdump --macho --private-headers "$exe" | grep -q 'LC_CODE_SIGNATURE'
+            done
+          elif [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            for exe in dist/*/*.app/Contents/MacOS/interpolini{,-cli}; do
+              file "$exe" | grep -q 'Mach-O 64-bit x86_64'
+            done
           fi
           # an artifact drops the mark of a program from its files, a tar keeps it
           tar -cf "$TARGET.tar" -C dist .

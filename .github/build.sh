@@ -7,10 +7,6 @@ target="${1:?target is required}"
 output="${2:-dist}"
 parts=("${@:3}")
 [[ ${#parts[@]} -gt 0 ]] || parts=(app svpflow rife)
-zig_version=0.15.2
-zig_package=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
-zigbuild_version=v0.23.4
-zigbuild_package=6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59
 xwin_version=v0.23.1
 xwin_package=c492c6dfb7e5ac0eee586b796e0fc950ba13077e7f0bbb046f445d71790d5360
 sdk_version=26.1
@@ -119,20 +115,27 @@ unpack() {
   rm "$work/download"
 }
 
-# on linux, macos is built with zig as the compiler and the linker, and with the sdk of apple
+# on linux, macos is built with clang, lld and the apple sdk
 build=(cargo build)
-if [[ "$target" == *-apple-darwin && "$(uname -s)" == Linux ]]; then
-  export ZIG="$work/zig-x86_64-linux-$zig_version/zig"
-  export ZIG_TARGET="${target%%-*}-macos.$MACOSX_DEPLOYMENT_TARGET"
+if $need_app && [[ "$target" == *-apple-darwin && "$(uname -s)" == Linux ]]; then
   export SDKROOT="$work/MacOSX$sdk_version.sdk"
-  [[ -x "$ZIG" ]] || unpack "https://ziglang.org/download/$zig_version/zig-x86_64-linux-$zig_version.tar.xz" "$zig_package"
-  zigbuild="$work/cargo-zigbuild-x86_64-unknown-linux-gnu"
-  [[ -d "$zigbuild" ]] || unpack "https://github.com/rust-cross/cargo-zigbuild/releases/download/$zigbuild_version/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" "$zigbuild_package"
   [[ -d "$SDKROOT" ]] || unpack "https://github.com/joseluisq/macosx-sdks/releases/download/$sdk_version/MacOSX$sdk_version.sdk.tar.xz" "$sdk_package"
-  export PATH="${ZIG%/*}:$zigbuild:$PATH"
+  target_env="${target//-/_}"
+  # shellcheck disable=SC2163
+  export "CC_${target_env}=clang" "AR_${target_env}=llvm-ar" "RANLIB_${target_env}=llvm-ranlib"
+  # shellcheck disable=SC2163
+  export "CFLAGS_${target_env}=--target=$target --sysroot=$SDKROOT -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
   # the step that reads the ffmpeg headers for rust needs the headers of the compiler and of the system
-  headers="--sysroot=$SDKROOT -isystem $(clang -print-resource-dir)/include -isystem $SDKROOT/usr/include"
-  build=(env "BINDGEN_EXTRA_CLANG_ARGS_$target=$headers" cargo zigbuild)
+  headers="--target=$target --sysroot=$SDKROOT -isystem $(clang -print-resource-dir)/include -isystem $SDKROOT/usr/include"
+  # shellcheck disable=SC2163
+  export "BINDGEN_EXTRA_CLANG_ARGS_${target_env}=$headers"
+  flags+=(
+    -C linker=clang
+    -C "link-arg=--target=$target"
+    -C link-arg=-fuse-ld=lld
+    -C "link-arg=--sysroot=$SDKROOT"
+    -C "link-arg=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+  )
 fi
 # on linux, windows is built with clang and the sdk of microsoft, which cargo-xwin gets and sets up
 if $need_app && [[ "$target" == x86_64-pc-windows-msvc && "$(uname -s)" == Linux ]]; then
