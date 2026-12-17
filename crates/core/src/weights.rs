@@ -23,7 +23,7 @@ fn gaussian(count: usize, mean: f64, start: f64, end: f64) -> Vec<f64> {
 }
 
 fn vegas(ratio: f64) -> Vec<f64> {
-    let factor = ratio as usize;
+    let factor = ratio.round() as usize;
     if factor % 2 == 1 {
         return vec![1.0; factor];
     }

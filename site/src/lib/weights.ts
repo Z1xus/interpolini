@@ -20,7 +20,7 @@ const gaussian = (count: number, mean: number, start: number, end: number) =>
 	spread(count, start, end).map((x) => Math.exp(-((x - mean) ** 2) / 2));
 
 const vegas = (ratio: number) => {
-	const factor = Math.trunc(ratio);
+	const factor = Math.round(ratio);
 	if (factor % 2 === 1) return Array<number>(factor).fill(1);
 	return Array.from({ length: factor + 1 }, (_, x) => (x === 0 || x === factor ? 1 : 2));
 };
