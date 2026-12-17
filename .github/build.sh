@@ -15,32 +15,32 @@ xwin_version=v0.23.1
 xwin_package=c492c6dfb7e5ac0eee586b796e0fc950ba13077e7f0bbb046f445d71790d5360
 sdk_version=26.1
 sdk_package=beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c
-svpflow_release=nightly-20261216-badc0de7988e
-precotti_release=nightly-20261216-badc0defd822
+svpflow_release=nightly-20261216-badc0de43f58
+precotti_release=nightly-20261217-badc0de75185
 inno_version=7.1.0
 inno_package=0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f
 
 case "$target" in
   x86_64-unknown-linux-gnu)
     name=interpolini-linux-x86_64
-    svpflow_package=41ed50433749043d9da3f80de7256cc15a0cc6f9de0945e70b799b87c455a8fa
-    precotti_package=70f0c403ed39216fe68caa505575126024b7f67a958034157a78bfbd21936f05
+    svpflow_package=baa82c32aa0cdb3cf2bad1f51d366fd40715696f54f394a6d4ee4db6cd3510e8
+    precotti_package=4f1aa7c701329dc8e1cf64f1cfc3a1b2b993793f0e44e9a18b5293d0811f6aae
     exe='' prefix=lib suffix=.so
     ;;
   x86_64-pc-windows-msvc)
     name=interpolini-windows-x86_64
-    svpflow_package=f1ab80f0192c97c716a03f166fa1ed2d7400e266580dd2d6f22d07353581e48f
-    precotti_package=5aae7ba0c22dff8d78f6941db8caf3c36c17e57d3c2b1df05e3d78d6aab360b0
+    svpflow_package=bfe72f4441e1e405b606902910272cc9f3eb52aea4438aba1b8771afc8e5fddd
+    precotti_package=795dce46e0ca6fac23c0f1f33ca49a87d8caf03b8e49d6a99cc9b413506dc8db
     exe=.exe prefix='' suffix=.dll
     ;;
   aarch64-apple-darwin | x86_64-apple-darwin)
     name=interpolini-macos-arm64
-    svpflow_package=01f051f5e53beb05c0127e2921992d6f4c67fb91c5f9ec585c181d0e32d802f4
-    precotti_package=8d2d23355e11d80725c7456213706ae92f0956b9e8c087f00893c428f88ddd06
+    svpflow_package=317086e032049c817f4c801af7b9c9e6e14150f8e15dcbeb4e83718e0ffad270
+    precotti_package=abc5ad976bcf1c8bacfd66a6b38375eae37cbefd871ca35697331c605044f6a1
     if [[ "$target" == x86_64-* ]]; then
       name=interpolini-macos-x86_64
-      svpflow_package=125a8a4a5a13e02364821fa7adf81f1f79a30cec1b9df0fcec5bedf7afe2a549
-      precotti_package=68249f8a340e9d91b1592b285c00b20c37776f5aa9a60db8e1fb4928b5da51b2
+      svpflow_package=75ac502a9452a742c0d894c0faf6b80dba102483d43101507c2473c8fa44c1d9
+      precotti_package=81b59a4df9722ba1694d14b15a091778f2367abed76ebe77cdb47b681f778c0e
     fi
     exe='' prefix=lib suffix=.dylib
     export MACOSX_DEPLOYMENT_TARGET=12.0

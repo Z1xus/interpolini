@@ -3,6 +3,7 @@
 ## 0.1.38
 - New: Hardware tab in Settings to pick GPU, CPU or separate decoding, SVP, RIFE and encoding
 - Changed: Single GPU by default for SVP, RIFE and NVENC, with opt-in multi-GPU
+- Changed: Over 50% smaller downloads on Windows and Linux
 - Fixed: Multi-GPU crashes, stalls and GPU/iGPU slowdown
 
 ## 0.1.37
